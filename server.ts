@@ -80,6 +80,8 @@ import {
   syncBotProfileNamePrivacy,
   clearSessionIdentityCaches,
   deleteGroupMessageFromServer,
+  deletePrivateMessageFromServer,
+  safeSendMessage,
 } from './src/moderationEngine.ts';
 import {
   initStickerQueue,
@@ -131,20 +133,26 @@ import {
   type CleanupMode,
 } from './src/storageCleanup.ts';
 import {
+  buildBaileysQuotedFromRecord,
   captureIncomingGroupMessages,
   enforceInboxMediaStorageLimit,
+  enqueueSenderAvatarsForInboxMessages,
   flushInboxStoreSync,
+  forceRefreshGroupInboxData,
   getInboxGroupsList,
   getInboxSettings,
   getInboxStorageStats,
   getInboxMessageById,
   getRecentGroupVoiceClips,
+  getSenderAvatarStatus,
   markGroupLeftInInbox,
   markInboxMessageDeleted,
   queryGroupInboxMessages,
   removeInboxMessageFromHistory,
   resolveSafeGroupAvatarFile,
   resolveSafeInboxMediaFile,
+  resolveSafeSenderAvatarFile,
+  resolveSenderAvatarKey,
   subscribeInboxEvents,
   syncConnectedGroupsToInbox,
   toggleMessageImportant,
@@ -152,6 +160,20 @@ import {
   type InboxGroupSummary,
   type InboxMessageRecord,
 } from './src/inboxStore.ts';
+import {
+  captureIncomingPrivateMessages,
+  enqueuePrivateInboxAvatars,
+  flushPrivateInboxStoreSync,
+  getPrivateChatsList,
+  getPrivateMessageById,
+  markPrivateChatRead,
+  markPrivateMessageDeleted,
+  queryPrivateChatMessages,
+  removePrivateMessageFromHistory,
+  resolveSafePrivateMediaFile,
+  type PrivateChatSummary,
+  type PrivateMessageRecord,
+} from './src/privateInboxStore.ts';
 import {
   clearVoiceModerationHistory,
   ensureWhisperModel,
@@ -279,6 +301,14 @@ function verifyMediaToken(token: string | undefined, resourceKey: string): boole
   }
 }
 
+function attachSignedSenderAvatarUrl(senderKey?: string | null): string | undefined {
+  if (!senderKey) return undefined;
+  const st = getSenderAvatarStatus(senderKey);
+  if (st.status !== 'ready') return undefined;
+  const mt = signMediaToken(`sender-avatar:${senderKey}`);
+  return `/api/inbox/sender-avatar/${encodeURIComponent(senderKey)}?mt=${encodeURIComponent(mt)}`;
+}
+
 function attachSignedAvatarUrl<T extends InboxGroupSummary>(group: T): T & { avatarUrl?: string } {
   if (group.avatarStatus === 'ready') {
     const mt = signMediaToken(`avatar:${group.id}`);
@@ -291,13 +321,60 @@ function attachSignedAvatarUrl<T extends InboxGroupSummary>(group: T): T & { ava
 }
 
 function attachSignedMediaUrls(msg: InboxMessageRecord): InboxMessageRecord & {
+  senderAvatarKey?: string;
+  senderAvatarUrl?: string;
   media?: InboxMessageRecord['media'] & { mediaUrl?: string; downloadUrl?: string };
 } {
-  if (!msg.media || msg.media.status !== 'saved') return msg;
+  const sKey = resolveSenderAvatarKey(msg.senderPhone, msg.senderJid, msg.senderAltJid);
+  const senderAvatarUrl = attachSignedSenderAvatarUrl(sKey);
+  const baseOut: any = {
+    ...msg,
+    ...(sKey ? { senderAvatarKey: sKey } : {}),
+    ...(senderAvatarUrl ? { senderAvatarUrl } : {}),
+  };
+  if (!msg.media || msg.media.status !== 'saved') return baseOut;
   const mt = signMediaToken(`media:${msg.groupId}:${msg.id}`);
   const base = `/api/inbox/media/${encodeURIComponent(msg.groupId)}/${encodeURIComponent(msg.id)}?mt=${encodeURIComponent(mt)}`;
   return {
+    ...baseOut,
+    media: {
+      ...msg.media,
+      mediaUrl: base,
+      downloadUrl: `${base}&download=1`,
+    },
+  };
+}
+
+function attachSignedPrivateChat<T extends PrivateChatSummary>(chat: T): T & {
+  avatarKey?: string;
+  avatarUrl?: string;
+} {
+  const key = resolveSenderAvatarKey(chat.phone, chat.id, chat.altJid);
+  const avatarUrl = attachSignedSenderAvatarUrl(key);
+  return {
+    ...chat,
+    ...(key ? { avatarKey: key } : {}),
+    ...(avatarUrl ? { avatarUrl } : {}),
+  };
+}
+
+function attachSignedPrivateMediaUrls(msg: PrivateMessageRecord): PrivateMessageRecord & {
+  senderAvatarKey?: string;
+  senderAvatarUrl?: string;
+  media?: PrivateMessageRecord['media'] & { mediaUrl?: string; downloadUrl?: string };
+} {
+  const sKey = resolveSenderAvatarKey(msg.senderPhone, msg.senderJid, msg.senderAltJid);
+  const senderAvatarUrl = attachSignedSenderAvatarUrl(sKey);
+  const baseOut: any = {
     ...msg,
+    ...(sKey ? { senderAvatarKey: sKey } : {}),
+    ...(senderAvatarUrl ? { senderAvatarUrl } : {}),
+  };
+  if (!msg.media || msg.media.status !== 'saved') return baseOut;
+  const mt = signMediaToken(`pmedia:${msg.chatId}:${msg.id}`);
+  const base = `/api/private-inbox/media/${encodeURIComponent(msg.chatId)}/${encodeURIComponent(msg.id)}?mt=${encodeURIComponent(mt)}`;
+  return {
+    ...baseOut,
     media: {
       ...msg.media,
       mediaUrl: base,
@@ -340,11 +417,28 @@ app.use('/api', (req: Request, res: Response, next) => {
         return next();
       }
     }
+    const pMediaMatch = req.path.match(/^\/private-inbox\/media\/([^/]+)\/([^/]+)$/);
+    if (pMediaMatch) {
+      const cId = decodeURIComponent(pMediaMatch[1]);
+      const mId = decodeURIComponent(pMediaMatch[2]);
+      const mt = typeof req.query.mt === 'string' ? req.query.mt : '';
+      if (verifyMediaToken(mt, `pmedia:${cId}:${mId}`)) {
+        return next();
+      }
+    }
     const avatarMatch = req.path.match(/^\/inbox\/avatar\/([^/]+)$/);
     if (avatarMatch) {
       const gId = decodeURIComponent(avatarMatch[1]);
       const mt = typeof req.query.mt === 'string' ? req.query.mt : '';
       if (verifyMediaToken(mt, `avatar:${gId}`)) {
+        return next();
+      }
+    }
+    const senderAvatarMatch = req.path.match(/^\/inbox\/sender-avatar\/([^/]+)$/);
+    if (senderAvatarMatch) {
+      const sKey = decodeURIComponent(senderAvatarMatch[1]);
+      const mt = typeof req.query.mt === 'string' ? req.query.mt : '';
+      if (verifyMediaToken(mt, `sender-avatar:${sKey}`)) {
         return next();
       }
     }
@@ -1191,6 +1285,9 @@ function setupSocketEvents(sock: WASocket, socketToken: number) {
       captureIncomingGroupMessages(sock, data.messages, 'history_sync').catch((err: any) => {
         console.warn('[Inbox History Sync Note]:', err?.message || err);
       });
+      captureIncomingPrivateMessages(sock, data.messages, 'history_sync').catch((err: any) => {
+        console.warn('[Private Inbox History Sync Note]:', err?.message || err);
+      });
     }
   });
 
@@ -1213,16 +1310,25 @@ function setupSocketEvents(sock: WASocket, socketToken: number) {
     for (const u of updates) {
       const remoteJid = u?.key?.remoteJid;
       const messageId = u?.key?.id;
-      if (!remoteJid || !messageId || !remoteJid.endsWith('@g.us')) continue;
+      if (!remoteJid || !messageId) continue;
       const stub = u?.update?.messageStubType;
       const protoType = u?.update?.message?.protocolMessage?.type;
       if (stub === 1 || stub === 68 || protoType === 0) {
-        await markInboxMessageDeleted(
-          remoteJid,
-          messageId,
-          'sender_revoke',
-          'প্রেরক WhatsApp থেকে মেসেজটি মুছে দিয়েছেন (Deleted for Everyone)'
-        ).catch(() => {});
+        if (remoteJid.endsWith('@g.us')) {
+          await markInboxMessageDeleted(
+            remoteJid,
+            messageId,
+            'sender_revoke',
+            'প্রেরক WhatsApp থেকে মেসেজটি মুছে দিয়েছেন (Deleted for Everyone)'
+          ).catch(() => {});
+        } else if (remoteJid.endsWith('@s.whatsapp.net') || remoteJid.endsWith('@lid')) {
+          await markPrivateMessageDeleted(
+            remoteJid,
+            messageId,
+            'sender_revoke',
+            'প্রেরক মেসেজটি মুছে দিয়েছেন (Deleted)'
+          ).catch(() => {});
+        }
       }
     }
   });
@@ -1243,9 +1349,13 @@ function setupSocketEvents(sock: WASocket, socketToken: number) {
           }
         }
       }
-      // Capture every WhatsApp group message & media (text, image, video, voice, audio, sticker, document, location, contact, revoke) BEFORE fast-path filter
-      captureIncomingGroupMessages(sock, messages, type === 'append' ? 'history_sync' : 'live').catch((err: any) => {
+      // Capture every WhatsApp group & private DM message/media BEFORE fast-path filter
+      const capSrc = type === 'append' ? 'history_sync' : 'live';
+      captureIncomingGroupMessages(sock, messages, capSrc).catch((err: any) => {
         console.warn('[Inbox Capture Note]:', err?.message || err);
+      });
+      captureIncomingPrivateMessages(sock, messages, capSrc).catch((err: any) => {
+        console.warn('[Private Inbox Capture Note]:', err?.message || err);
       });
     }
     if (type === 'append' && Array.isArray(messages)) {
@@ -2949,7 +3059,7 @@ app.get('/api/inbox/groups', async (_req: Request, res: Response) => {
   }
 });
 
-app.get('/api/inbox/groups/:groupId/messages', (req: Request, res: Response) => {
+app.get('/api/inbox/groups/:groupId/messages', async (req: Request, res: Response) => {
   try {
     const groupId = decodeURIComponent(String(req.params.groupId || '')).trim();
     if (!groupId || !/^[0-9A-Za-z._-]+@g\.us$/.test(groupId)) {
@@ -2965,6 +3075,11 @@ app.get('/api/inbox/groups/:groupId/messages', (req: Request, res: Response) => 
     const dateFrom = typeof req.query.dateFrom === 'string' ? req.query.dateFrom : undefined;
     const dateTo = typeof req.query.dateTo === 'string' ? req.query.dateTo : undefined;
     const deletedOnly = req.query.deletedOnly === '1' || req.query.deletedOnly === 'true';
+    const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
+
+    if (forceRefresh && currentSock && botState.status === 'connected') {
+      await forceRefreshGroupInboxData(currentSock, groupId).catch(() => {});
+    }
 
     const result = queryGroupInboxMessages({
       groupId,
@@ -2979,6 +3094,10 @@ app.get('/api/inbox/groups/:groupId/messages', (req: Request, res: Response) => 
       deletedOnly,
     });
 
+    if (currentSock && result.messages.length > 0) {
+      enqueueSenderAvatarsForInboxMessages(currentSock, result.messages, forceRefresh);
+    }
+
     res.json({
       success: true,
       group: result.group ? attachSignedAvatarUrl(result.group) : null,
@@ -2991,6 +3110,66 @@ app.get('/api/inbox/groups/:groupId/messages', (req: Request, res: Response) => 
     res.status(500).json({ success: false, error: err?.message || 'Failed to load group inbox messages' });
   }
 });
+
+app.post('/api/inbox/groups/:groupId/refresh', async (req: Request, res: Response) => {
+  try {
+    const groupId = decodeURIComponent(String(req.params.groupId || '')).trim();
+    if (!groupId || !/^[0-9A-Za-z._-]+@g\.us$/.test(groupId)) {
+      return res.status(400).json({ success: false, error: 'সঠিক গ্রুপ আইডি (@g.us) প্রয়োজন।' });
+    }
+    if (currentSock && botState.status === 'connected') {
+      await refreshAllConnectedGroups(currentSock, 9000).catch(() => {});
+      await forceRefreshGroupInboxData(currentSock, groupId).catch(() => {});
+    }
+    const groups = getInboxGroupsList().map(attachSignedAvatarUrl);
+    res.json({ success: true, groups });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || 'Refresh failed' });
+  }
+});
+
+async function handleSendGroupInboxMessage(req: Request, res: Response) {
+  try {
+    const groupId = String(req.body?.groupId || '').trim();
+    const text = String(req.body?.text || '').trim();
+    const quotedMessageId = req.body?.quotedMessageId ? String(req.body.quotedMessageId).trim() : '';
+
+    if (!groupId || !/^[0-9A-Za-z._-]+@g\.us$/.test(groupId) || !text) {
+      return res.status(400).json({ success: false, error: 'গ্রুপ আইডি ও মেসেজ টেক্সট প্রয়োজন।' });
+    }
+    if (!currentSock || botState.status !== 'connected') {
+      return res.status(503).json({ success: false, error: 'WhatsApp বট বর্তমানে কানেক্টেড নেই।' });
+    }
+
+    let sendOptions: any = undefined;
+    if (quotedMessageId) {
+      const targetRecord = getInboxMessageById(groupId, quotedMessageId);
+      if (targetRecord) {
+        sendOptions = {
+          quoted: buildBaileysQuotedFromRecord(groupId, targetRecord),
+          quotedPreview: {
+            id: targetRecord.id,
+            senderName: targetRecord.senderName,
+            senderPhone: targetRecord.senderPhone,
+            text: (targetRecord.text || `[${targetRecord.messageType}]`).slice(0, 180),
+            messageType: targetRecord.messageType,
+          },
+        };
+      }
+    }
+
+    const ok = await safeSendMessage(currentSock, groupId, { text }, sendOptions);
+    if (!ok) {
+      return res.status(500).json({ success: false, error: 'গ্রুপে মেসেজ পাঠানো যায়নি।' });
+    }
+    res.json({ success: true });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || 'মেসেজ পাঠাতে সমস্যা হয়েছে।' });
+  }
+}
+
+app.post('/api/moderation/send', handleSendGroupInboxMessage);
+app.post('/api/inbox/send', handleSendGroupInboxMessage);
 
 app.post('/api/inbox/messages/important', (req: Request, res: Response) => {
   try {
@@ -3214,6 +3393,245 @@ app.get('/api/inbox/avatar/:groupId', (req: Request, res: Response) => {
   }
 });
 
+app.get('/api/inbox/sender-avatar/:senderKey', (req: Request, res: Response) => {
+  try {
+    const senderKey = decodeURIComponent(String(req.params.senderKey || '')).trim();
+    if (!senderKey || !/^[0-9A-Za-z._-]+$/.test(senderKey)) {
+      return res.status(400).end();
+    }
+    const avatarPath = resolveSafeSenderAvatarFile(senderKey);
+    if (!avatarPath) {
+      return res.status(404).end();
+    }
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'private, max-age=3600');
+    res.setHeader('Content-Type', 'image/jpeg');
+    fs.createReadStream(avatarPath).pipe(res);
+  } catch {
+    res.status(404).end();
+  }
+});
+
+// -----------------------------------------------------------------------------
+// BOT PRIVATE WHATSAPP INBOX ENDPOINTS (Hidden 5-second Trigger)
+// -----------------------------------------------------------------------------
+app.get('/api/private-inbox/chats', (_req: Request, res: Response) => {
+  try {
+    if (currentSock && botState.status === 'connected') {
+      enqueuePrivateInboxAvatars(currentSock, false);
+    }
+    const chats = getPrivateChatsList().map(attachSignedPrivateChat);
+    res.json({
+      success: true,
+      online: botState.status === 'connected',
+      botPhone: botState.phoneNumber || '',
+      botName: botState.user?.name || 'WAGuard Bot',
+      chats,
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || 'Failed to load private chats' });
+  }
+});
+
+app.post('/api/private-inbox/refresh', (_req: Request, res: Response) => {
+  try {
+    if (currentSock && botState.status === 'connected') {
+      enqueuePrivateInboxAvatars(currentSock, true);
+    }
+    const chats = getPrivateChatsList().map(attachSignedPrivateChat);
+    res.json({
+      success: true,
+      online: botState.status === 'connected',
+      chats,
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || 'Refresh failed' });
+  }
+});
+
+app.get('/api/private-inbox/chats/:chatId/messages', (req: Request, res: Response) => {
+  try {
+    const chatId = decodeURIComponent(String(req.params.chatId || '')).trim();
+    if (!chatId || (!chatId.endsWith('@s.whatsapp.net') && !chatId.endsWith('@lid'))) {
+      return res.status(400).json({ success: false, error: 'সঠিক প্রাইভেট চ্যাট আইডি প্রয়োজন।' });
+    }
+    const limit = Number(req.query.limit || 40);
+    const beforeTimestamp = req.query.beforeTimestamp ? Number(req.query.beforeTimestamp) : undefined;
+    const beforeId = typeof req.query.beforeId === 'string' ? req.query.beforeId : undefined;
+    const query = typeof req.query.query === 'string' ? req.query.query : undefined;
+
+    markPrivateChatRead(chatId);
+    const result = queryPrivateChatMessages({ chatId, limit, beforeTimestamp, beforeId, query });
+
+    if (currentSock && botState.status === 'connected') {
+      enqueuePrivateInboxAvatars(currentSock, false);
+    }
+
+    res.json({
+      success: true,
+      chat: result.chat ? attachSignedPrivateChat(result.chat) : null,
+      messages: result.messages.map(attachSignedPrivateMediaUrls),
+      hasMore: result.hasMore,
+      totalMatching: result.totalMatching,
+      nextCursor: result.nextCursor,
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || 'Failed to load private messages' });
+  }
+});
+
+app.post('/api/private-inbox/chats/:chatId/read', (req: Request, res: Response) => {
+  const chatId = decodeURIComponent(String(req.params.chatId || '')).trim();
+  if (chatId) markPrivateChatRead(chatId);
+  res.json({ success: true });
+});
+
+app.post('/api/private-inbox/send', async (req: Request, res: Response) => {
+  try {
+    const chatId = String(req.body?.chatId || '').trim();
+    const text = String(req.body?.text || '').trim();
+    const quotedMessageId = req.body?.quotedMessageId ? String(req.body.quotedMessageId).trim() : '';
+
+    if (!chatId || (!chatId.endsWith('@s.whatsapp.net') && !chatId.endsWith('@lid')) || !text) {
+      return res.status(400).json({ success: false, error: 'সঠিক চ্যাট আইডি ও মেসেজ টেক্সট প্রয়োজন।' });
+    }
+    if (!currentSock || botState.status !== 'connected') {
+      return res.status(503).json({ success: false, error: 'WhatsApp বট বর্তমানে কানেক্টেড নেই।' });
+    }
+
+    let sendOptions: any = { isDashboardOutgoing: true };
+    if (quotedMessageId) {
+      const targetRecord = getPrivateMessageById(chatId, quotedMessageId);
+      if (targetRecord) {
+        sendOptions.quoted = buildBaileysQuotedFromRecord(chatId, targetRecord);
+        sendOptions.quotedPreview = {
+          id: targetRecord.id,
+          senderName: targetRecord.senderName,
+          senderPhone: targetRecord.senderPhone,
+          text: (targetRecord.text || `[${targetRecord.messageType}]`).slice(0, 180),
+          messageType: targetRecord.messageType,
+        };
+      }
+    }
+
+    const ok = await safeSendMessage(currentSock, chatId, { text }, sendOptions);
+    if (!ok) {
+      return res.status(500).json({ success: false, error: 'মেসেজ পাঠানো যায়নি।' });
+    }
+    res.json({ success: true });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || 'Failed to send DM' });
+  }
+});
+
+app.post('/api/private-inbox/messages/delete', async (req: Request, res: Response) => {
+  try {
+    const chatId = String(req.body?.chatId || '').trim();
+    const messageId = String(req.body?.messageId || '').trim();
+    const mode = req.body?.mode === 'local_only' ? 'local_only' : 'whatsapp';
+    if (!chatId || !messageId) {
+      return res.status(400).json({ success: false, error: 'সঠিক chatId ও messageId প্রয়োজন।' });
+    }
+    const record = getPrivateMessageById(chatId, messageId);
+    if (!record) {
+      return res.status(404).json({ success: false, error: 'মেসেজটি পাওয়া যায়নি।' });
+    }
+    if (mode === 'local_only') {
+      await removePrivateMessageFromHistory(chatId, messageId);
+      return res.json({ success: true, mode: 'local_only', removedMessageId: messageId });
+    }
+    const result = await deletePrivateMessageFromServer(currentSock, chatId, record);
+    if (!result.success) {
+      return res.status(result.statusCode || 400).json({ success: false, error: result.error || 'ডিলিট করা যায়নি।' });
+    }
+    const updated = getPrivateMessageById(chatId, messageId);
+    res.json({ success: true, message: updated ? attachSignedPrivateMediaUrls(updated) : null });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || 'Delete failed' });
+  }
+});
+
+app.get('/api/private-inbox/media/:chatId/:messageId', async (req: Request, res: Response) => {
+  try {
+    const chatId = decodeURIComponent(String(req.params.chatId || '')).trim();
+    const messageId = decodeURIComponent(String(req.params.messageId || '')).trim();
+    const found = resolveSafePrivateMediaFile(chatId, messageId);
+    if (!found) {
+      return res.status(404).json({ success: false, error: 'মিডিয়া পাওয়া যায়নি।' });
+    }
+    const { filePath, record } = found;
+    const rawMime = (record.media?.mimeType || 'application/octet-stream').split(';')[0].trim().toLowerCase();
+    const isActiveContent =
+      rawMime.includes('html') ||
+      rawMime.includes('svg') ||
+      rawMime.includes('xml') ||
+      rawMime.includes('javascript') ||
+      rawMime.includes('ecmascript');
+    const forceDownload = req.query.download === '1' || req.query.download === 'true' || isActiveContent;
+    const requestedFormat = String(req.query.format || '').trim().toLowerCase();
+    const fallbackPrefix = `dm_${messageId.slice(0, 10)}`;
+
+    if (
+      requestedFormat === 'mp3' &&
+      (record.messageType === 'voice' || record.messageType === 'audio' || rawMime.startsWith('audio/'))
+    ) {
+      const ffmpegPath = resolveFfmpegBinaryPath();
+      if (ffmpegPath) {
+        const tmpOut = path.join(os.tmpdir(), `waguard_dm_${crypto.randomBytes(8).toString('hex')}.mp3`);
+        try {
+          await execFileAsync(
+            ffmpegPath,
+            ['-y', '-i', filePath, '-vn', '-c:a', 'libmp3lame', '-b:a', '96k', '-ar', '24000', '-f', 'mp3', tmpOut],
+            { timeout: 15000 }
+          );
+          const mp3Buffer = await fs.promises.readFile(tmpOut);
+          await fs.promises.unlink(tmpOut).catch(() => {});
+          res.setHeader('X-Content-Type-Options', 'nosniff');
+          res.setHeader('Cache-Control', 'private, max-age=3600');
+          res.setHeader('Accept-Ranges', 'bytes');
+          res.setHeader('Content-Type', 'audio/mpeg');
+          res.setHeader('Content-Disposition', forceDownload ? `attachment; filename="${fallbackPrefix}.mp3"` : `inline; filename="${fallbackPrefix}.mp3"`);
+          res.setHeader('Content-Length', String(mp3Buffer.length));
+          return res.end(mp3Buffer);
+        } catch {
+          await fs.promises.unlink(tmpOut).catch(() => {});
+        }
+      }
+    }
+
+    const stat = fs.statSync(filePath);
+    const totalSize = stat.size;
+    const safeDownloadName = (record.media?.fileName || `${fallbackPrefix}${path.extname(filePath) || '.bin'}`)
+      .replace(/["\r\n\\/]/g, '_');
+
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'private, max-age=3600');
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('Content-Type', isActiveContent ? 'application/octet-stream' : rawMime || 'application/octet-stream');
+    res.setHeader('Content-Disposition', forceDownload ? `attachment; filename="${safeDownloadName}"` : `inline; filename="${safeDownloadName}"`);
+
+    const rangeHeader = req.headers.range;
+    if (rangeHeader && typeof rangeHeader === 'string' && rangeHeader.startsWith('bytes=')) {
+      const [startRaw, endRaw] = rangeHeader.replace(/^bytes=/, '').split('-');
+      const start = startRaw ? Number(startRaw) : 0;
+      const end = endRaw ? Math.min(totalSize - 1, Number(endRaw)) : totalSize - 1;
+      if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start >= totalSize || end < start) {
+        return res.status(416).setHeader('Content-Range', `bytes */${totalSize}`).end();
+      }
+      res.status(206);
+      res.setHeader('Content-Range', `bytes ${start}-${end}/${totalSize}`);
+      res.setHeader('Content-Length', String(end - start + 1));
+      fs.createReadStream(filePath, { start, end }).pipe(res);
+      return;
+    }
+
+    res.setHeader('Content-Length', String(totalSize));
+    fs.createReadStream(filePath).pipe(res);
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || 'Private media read error' });
+  }
+});
+
 app.get('/api/inbox/storage', (_req: Request, res: Response) => {
   res.json({
     success: true,
@@ -3320,10 +3738,21 @@ async function startServer() {
       const unsub = subscribeInboxEvents((ev) => {
         if (ws.readyState !== 1) return;
         try {
+          const isPrivateEvt = ev.type.startsWith('private_inbox:');
           const payload = {
             ...ev,
-            ...(ev.message ? { message: attachSignedMediaUrls(ev.message) } : {}),
+            ...(ev.message
+              ? {
+                  message: isPrivateEvt
+                    ? attachSignedPrivateMediaUrls(ev.message as PrivateMessageRecord)
+                    : attachSignedMediaUrls(ev.message as InboxMessageRecord),
+                }
+              : {}),
             ...(ev.groupSummary ? { groupSummary: attachSignedAvatarUrl(ev.groupSummary) } : {}),
+            ...(ev.chatSummary ? { chatSummary: attachSignedPrivateChat(ev.chatSummary as PrivateChatSummary) } : {}),
+            ...(ev.type === 'inbox:sender_avatar_updated' && ev.senderKey
+              ? { senderAvatarUrl: attachSignedSenderAvatarUrl(ev.senderKey) }
+              : {}),
           };
           ws.send(JSON.stringify(payload));
         } catch {}
@@ -3401,6 +3830,7 @@ async function startServer() {
     flushDatabaseSync();
     flushStickerQueueSync();
     flushInboxStoreSync();
+    flushPrivateInboxStoreSync();
     flushVoiceModerationSync();
     clearInterval(wsHeartbeat);
     try {

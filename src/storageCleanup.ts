@@ -14,6 +14,8 @@ import {
   INBOX_AVATARS_DIR,
   MODERATION_DB_PATH,
   PRIMARY_SESSIONS_DIR,
+  PRIVATE_INBOX_DIR,
+  PRIVATE_INBOX_MEDIA_DIR,
   PROJECT_ROOT,
   STICKER_QUEUE_DB_PATH,
   VOICE_MODERATION_DB_PATH,
@@ -26,6 +28,7 @@ import {
   getInboxReclaimableMediaBytesSync,
   trimNonImportantInboxMessagesForSpace,
 } from './inboxStore.ts';
+import { enforcePrivateInboxMediaLimit } from './privateInboxStore.ts';
 import {
   clearAllModerationHistories,
   pruneExpiredModerationHistories,
@@ -267,6 +270,11 @@ function getProtectedRoots(): string[] {
     path.resolve(DATA_DIR, 'group_inbox', 'inbox_index.json'),
     path.resolve(DATA_DIR, 'group_inbox', 'inbox_index.json.tmp'),
     path.resolve(DATA_DIR, 'group_inbox', 'messages'),
+    path.resolve(DATA_DIR, 'group_inbox', 'sender_avatars.json'),
+    path.resolve(DATA_DIR, 'group_inbox', 'sender_avatars.json.tmp'),
+    path.resolve(PRIVATE_INBOX_DIR, 'private_index.json'),
+    path.resolve(PRIVATE_INBOX_DIR, 'private_index.json.tmp'),
+    path.resolve(PRIVATE_INBOX_DIR, 'messages'),
     path.resolve(INBOX_AVATARS_DIR),
     path.resolve(ERROR_LOGS_DIR),
     path.resolve(PROJECT_ROOT, 'tools'),
@@ -287,6 +295,7 @@ function getCleanableAllowedRoots(): string[] {
     path.resolve(OS_TEMP_CACHE_DIR),
     path.resolve(OS_TEMP_MEDIA_DIR),
     path.resolve(INBOX_MEDIA_DIR),
+    path.resolve(PRIVATE_INBOX_MEDIA_DIR),
     path.resolve(VOICE_TEMP_AUDIO_DIR),
   ];
 }
@@ -309,6 +318,8 @@ export function isProtectedPath(targetPath: string): boolean {
     name.startsWith('cleanup_state') ||
     name.startsWith('voice_moderation') ||
     name.startsWith('inbox_index') ||
+    name.startsWith('private_index') ||
+    name.startsWith('sender_avatars') ||
     name === '.auth_secret' ||
     name.startsWith('.env') ||
     name.startsWith('error-')
@@ -1694,13 +1705,19 @@ export async function emergencyReclaimDiskSpaceOnEnospc(): Promise<boolean> {
     }));
     freed += inboxPrune.bytesFreed;
 
+    const privPrune = await enforcePrivateInboxMediaLimit(512 * 1024).catch(() => ({
+      filesRemoved: 0,
+      bytesFreed: 0,
+    }));
+    freed += privPrune.bytesFreed;
+
     const msgTrim = await trimNonImportantInboxMessagesForSpace(300).catch(() => ({
       messagesTrimmed: 0,
       bytesEstimateFreed: 0,
     }));
     freed += msgTrim.bytesEstimateFreed;
 
-    return freed > 0 || inboxPrune.filesRemoved > 0 || msgTrim.messagesTrimmed > 0;
+    return freed > 0 || inboxPrune.filesRemoved > 0 || privPrune.filesRemoved > 0 || msgTrim.messagesTrimmed > 0;
   } catch {
     return freed > 0;
   } finally {

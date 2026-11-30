@@ -63,6 +63,8 @@ import {
   AudioLines,
   Wifi,
   Calendar,
+  Maximize2,
+  Minimize2,
 } from 'lucide-react';
 import { HELP_ITEMS } from './helpData.ts';
 import { HelpModal } from './components/HelpModal.tsx';
@@ -105,6 +107,7 @@ import {
 } from './components/VoiceModerationPage.tsx';
 import { AiMascotOverlay } from './components/AiMascotOverlay.tsx';
 import { WAGuardLogo } from './components/WAGuardLogo.tsx';
+import { BotPrivateInboxOverlay } from './components/BotPrivateInboxOverlay.tsx';
 
 interface LatestDisconnectInfo {
   id: string;
@@ -853,6 +856,46 @@ export default function App() {
   const restoreHomeScrollRef = useRef<boolean>(false);
   const liveStatusRef = useRef(liveStatus);
   const baileysUrlRef = useRef(baileysUrl);
+  const [isPrivateInboxOpen, setIsPrivateInboxOpen] = useState(false);
+  const [groupsFullScreen, setGroupsFullScreen] = useState(false);
+  const brandHoldTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const brandHoldStartRef = useRef<{ x: number; y: number } | null>(null);
+
+  const cancelBrandHold = () => {
+    if (brandHoldTimerRef.current) {
+      clearTimeout(brandHoldTimerRef.current);
+      brandHoldTimerRef.current = null;
+    }
+    brandHoldStartRef.current = null;
+  };
+
+  useEffect(() => {
+    return () => cancelBrandHold();
+  }, []);
+
+  const handleBrandPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    cancelBrandHold();
+    brandHoldStartRef.current = { x: e.clientX, y: e.clientY };
+    brandHoldTimerRef.current = setTimeout(() => {
+      brandHoldTimerRef.current = null;
+      brandHoldStartRef.current = null;
+      try {
+        if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+          navigator.vibrate(45);
+        }
+      } catch {}
+      setIsPrivateInboxOpen(true);
+      showNotification(isBn ? 'বটের প্রাইভেট WhatsApp ইনবক্স খোলা হয়েছে!' : 'Bot WhatsApp inbox unlocked!');
+    }, 5000);
+  };
+
+  const handleBrandPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const start = brandHoldStartRef.current;
+    if (!start) return;
+    if (Math.abs(e.clientX - start.x) > 18 || Math.abs(e.clientY - start.y) > 18) {
+      cancelBrandHold();
+    }
+  };
 
   useEffect(() => {
     activePageRef.current = activePage;
@@ -2565,7 +2608,15 @@ export default function App() {
 
       {/* Clean Frosted Header */}
       <header className="header">
-        <div className="brand">
+        <div
+          className="brand select-none"
+          onPointerDown={handleBrandPointerDown}
+          onPointerMove={handleBrandPointerMove}
+          onPointerUp={cancelBrandHold}
+          onPointerCancel={cancelBrandHold}
+          onPointerLeave={cancelBrandHold}
+          onContextMenu={(e) => e.preventDefault()}
+        >
           <div className="brandmark">
             <WAGuardLogo variant="mark" className="w-[19px] h-[19px]" />
           </div>
@@ -5299,12 +5350,22 @@ export default function App() {
 
           {/* GROUPS PAGE */}
           {activePage === 'groups' && (
-            <section className="page active" id="groups">
+            <section
+              className={`page active ${
+                groupsFullScreen
+                  ? '!fixed !inset-0 !z-[65] !bg-[#f4f8f5] !overflow-y-auto !p-4 sm:!p-6 !m-0 !max-w-none'
+                  : ''
+              }`}
+              id="groups"
+            >
               <div className="page-head">
                 <div>
                   <button
                     type="button"
-                    onClick={() => navigateToPage('home')}
+                    onClick={() => {
+                      setGroupsFullScreen(false);
+                      navigateToPage('home');
+                    }}
                     className="sub-back-btn mb-2 cursor-pointer"
                   >
                     <ArrowLeft size={12} className="text-[#087f55]" /> {isBn ? 'হোম পেজ' : 'Home'}
@@ -5312,13 +5373,26 @@ export default function App() {
                   <h1>{t.groupsTitle}</h1>
                   <p>{t.groupsSub}</p>
                 </div>
-                <button
-                  className={`btn primary ${isGroupsLoading ? 'is-loading' : ''}`}
-                  onClick={loadGroups}
-                >
-                  <RefreshCw size={12} />
-                  <span className="btn-text">{t.refresh}</span>
-                </button>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    className="btn outline"
+                    onClick={() => setGroupsFullScreen((prev) => !prev)}
+                  >
+                    {groupsFullScreen ? <Minimize2 size={12} /> : <Maximize2 size={12} />}
+                    <span className="btn-text">
+                      {groupsFullScreen ? (isBn ? 'ছোট ভিউ' : 'Exit Full') : (isBn ? 'ফুল স্ক্রিন' : 'Full Screen')}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    className={`btn primary ${isGroupsLoading ? 'is-loading' : ''}`}
+                    onClick={() => loadGroups()}
+                  >
+                    <RefreshCw size={12} className={isGroupsLoading ? 'animate-spin' : ''} />
+                    <span className="btn-text">{t.refresh}</span>
+                  </button>
+                </div>
               </div>
 
               <div className="card">
@@ -5327,8 +5401,8 @@ export default function App() {
                     <h3>{isBn ? 'কানেক্টেড গ্রুপসমূহ' : 'Connected Groups'}</h3>
                     <p>
                       {isBn
-                        ? 'যেকোনো গ্রুপের ওপর ক্লিক করলে সার্ভার থেকে সেই গ্রুপ লিভ নেওয়ার অপশন ওপেন হবে।'
-                        : 'Click any group below to open the Leave Group from Server option.'}
+                        ? 'সরাসরি গ্রুপ ইনবক্স খুলুন অথবা গ্রুপে ক্লিক করে সার্ভার থেকে লিভ অপশন দেখুন।'
+                        : 'Open any group inbox in full screen or click a row to leave from server.'}
                     </p>
                   </div>
                   <div className="symbol sb">
@@ -5404,11 +5478,11 @@ export default function App() {
                             <tr
                               key={g.id}
                               onMouseDown={() => {
-                                const t = setTimeout(() => {
+                                const holdTimer = setTimeout(() => {
                                   openGroupInbox(g.id);
                                   showNotification(isBn ? '৫ সেকেন্ড হোল্ড করায় গ্রুপ ইনবক্স ওপেন হলো!' : 'Group inbox opened via 5s hold!');
                                 }, 5000);
-                                (window as any).__waguard_hold_timer = t;
+                                (window as any).__waguard_hold_timer = holdTimer;
                               }}
                               onMouseUp={() => {
                                 if ((window as any).__waguard_hold_timer) {
@@ -5423,11 +5497,11 @@ export default function App() {
                                 }
                               }}
                               onTouchStart={() => {
-                                const t = setTimeout(() => {
+                                const holdTimer = setTimeout(() => {
                                   openGroupInbox(g.id);
                                   showNotification(isBn ? '৫ সেকেন্ড হোল্ড করায় গ্রুপ ইনবক্স ওপেন হলো!' : 'Group inbox opened via 5s hold!');
                                 }, 5000);
-                                (window as any).__waguard_hold_timer = t;
+                                (window as any).__waguard_hold_timer = holdTimer;
                               }}
                               onTouchEnd={() => {
                                 if ((window as any).__waguard_hold_timer) {
@@ -5447,14 +5521,28 @@ export default function App() {
                               </td>
                               <td className="tabular-nums">{g.participants} {isBn ? 'সদস্য' : 'members'}</td>
                               <td>
-                                  <div className="flex items-center justify-between gap-2">
+                                  <div className="flex items-center justify-between gap-2 flex-wrap">
                                     <span className="status-tag good">
                                       <CheckCircle2 size={12} style={{ display: 'inline', marginRight: '4px' }} />
                                       {t.protectedBadge}
                                     </span>
-                                    <span className="text-[11px] font-bold text-rose-600 whitespace-nowrap">
-                                      {isSelected ? (isBn ? 'নিশ্চিত করুন' : 'Selected') : isBn ? 'লিভ অপশন' : 'Leave'}
-                                    </span>
+                                    <div className="flex items-center gap-2 shrink-0">
+                                      <button
+                                        type="button"
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          setGroupsFullScreen(false);
+                                          openGroupInbox(g.id);
+                                        }}
+                                        className="inline-flex items-center gap-1 min-h-[32px] px-2.5 py-1 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-[11px] font-bold cursor-pointer whitespace-nowrap"
+                                      >
+                                        <Inbox size={12} />
+                                        <span>{isBn ? 'ইনবক্স' : 'Open'}</span>
+                                      </button>
+                                      <span className="text-[11px] font-bold text-rose-600 whitespace-nowrap">
+                                        {isSelected ? (isBn ? 'নিশ্চিত করুন' : 'Selected') : isBn ? 'লিভ' : 'Leave'}
+                                      </span>
+                                    </div>
                                   </div>
                                 </td>
                             </tr>
@@ -6159,6 +6247,17 @@ export default function App() {
 
       {/* Interactive Cute Demon AI Mascot Overlay */}
       <AiMascotOverlay />
+
+      {/* Hidden Full-Screen Bot WhatsApp Private Inbox (5s hold on brand name) */}
+      <BotPrivateInboxOverlay
+        isOpen={isPrivateInboxOpen}
+        isBn={isBn}
+        apiBaseUrl={baileysUrl}
+        adminToken={localStorage.getItem('wg_admin_token') || ''}
+        callApi={callApi}
+        showNotification={showNotification}
+        onClose={() => setIsPrivateInboxOpen(false)}
+      />
     </div>
   );
 }

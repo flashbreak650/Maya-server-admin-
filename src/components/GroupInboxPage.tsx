@@ -9,6 +9,7 @@ import {
   CheckCircle2,
   ChevronDown,
   Contact2,
+  CornerUpLeft,
   Download,
   ExternalLink,
   Eye,
@@ -21,8 +22,10 @@ import {
   Loader2,
   LogOut,
   MapPin,
+  Maximize2,
   MessageSquare,
   Mic,
+  Minimize2,
   MoreVertical,
   Music,
   Paperclip,
@@ -81,6 +84,8 @@ export interface InboxMessageRecord {
   senderJid: string;
   senderPhone: string;
   senderName: string;
+  senderAvatarKey?: string;
+  senderAvatarUrl?: string;
   fromMe: boolean;
   timestamp: number;
   messageType: InboxMessageType;
@@ -148,7 +153,7 @@ export interface InboxStorageStats {
   avatarsBytes: number;
 }
 
-function formatBytesHuman(bytes?: number): string {
+export function formatBytesHuman(bytes?: number): string {
   if (!bytes || bytes <= 0) return '0 B';
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
@@ -156,14 +161,14 @@ function formatBytesHuman(bytes?: number): string {
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
-function formatDurationClock(sec?: number): string {
+export function formatDurationClock(sec?: number): string {
   const total = Math.max(0, Math.round(sec || 0));
   const mins = Math.floor(total / 60);
   const rem = total % 60;
   return `${mins}:${rem < 10 ? '0' : ''}${rem}`;
 }
 
-function formatShortTime(ts?: number, isBn = true): string {
+export function formatShortTime(ts?: number, isBn = true): string {
   if (!ts || ts <= 0) return isBn ? '—' : '—';
   const d = new Date(ts);
   const now = new Date();
@@ -177,7 +182,7 @@ function formatShortTime(ts?: number, isBn = true): string {
   return d.toLocaleDateString([], { month: 'short', day: 'numeric' });
 }
 
-function formatFullTimestamp(ts: number): string {
+export function formatFullTimestamp(ts: number): string {
   try {
     return new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
   } catch {
@@ -212,7 +217,7 @@ function getMessageTypeLabel(type: InboxMessageType, isBn: boolean): string {
   }
 }
 
-function buildApiMediaUrl(pathOrUrl: string | undefined, apiBaseUrl: string): string {
+export function buildApiMediaUrl(pathOrUrl: string | undefined, apiBaseUrl: string): string {
   if (!pathOrUrl) return '';
   if (/^https?:\/\//i.test(pathOrUrl)) return pathOrUrl;
   const base = apiBaseUrl.trim().replace(/\/+$/, '');
@@ -279,6 +284,87 @@ function GroupAvatarBadge({
   );
 }
 
+const AVATAR_TONES = [
+  'bg-emerald-700 text-white',
+  'bg-teal-700 text-white',
+  'bg-sky-700 text-white',
+  'bg-indigo-700 text-white',
+  'bg-amber-700 text-white',
+  'bg-rose-700 text-white',
+  'bg-cyan-700 text-white',
+];
+
+function pickAvatarTone(seed: string): string {
+  let hash = 0;
+  for (let i = 0; i < seed.length; i++) {
+    hash = (hash * 31 + seed.charCodeAt(i)) | 0;
+  }
+  return AVATAR_TONES[Math.abs(hash) % AVATAR_TONES.length];
+}
+
+export function SenderAvatarBadge({
+  name,
+  phone,
+  avatarUrl,
+  apiBaseUrl,
+  sizeClass = 'w-8 h-8',
+  onPreview,
+}: {
+  name: string;
+  phone?: string;
+  avatarUrl?: string;
+  apiBaseUrl: string;
+  sizeClass?: string;
+  onPreview?: (src: string, title: string) => void;
+}) {
+  const [imgFailed, setImgFailed] = useState(false);
+  useEffect(() => {
+    setImgFailed(false);
+  }, [avatarUrl]);
+
+  const resolved = buildApiMediaUrl(avatarUrl, apiBaseUrl);
+  const label = (name || phone || 'U').replace(/^@+/, '').trim();
+  const initials =
+    label
+      .split(/\s+/)
+      .filter(Boolean)
+      .slice(0, 2)
+      .map((s) => s[0])
+      .join('')
+      .toUpperCase() || 'U';
+  const tone = pickAvatarTone(phone || label);
+
+  if (resolved && !imgFailed) {
+    return (
+      <button
+        type="button"
+        onClick={() => onPreview?.(resolved, name || phone || 'Profile')}
+        className={`${sizeClass} rounded-full overflow-hidden border border-black/10 bg-slate-200 shrink-0 shadow-2xs ${
+          onPreview ? 'cursor-pointer hover:opacity-90' : 'cursor-default'
+        }`}
+        title={name}
+      >
+        <img
+          src={resolved}
+          alt={name}
+          referrerPolicy="no-referrer"
+          onError={() => setImgFailed(true)}
+          className="w-full h-full object-cover"
+        />
+      </button>
+    );
+  }
+
+  return (
+    <div
+      className={`${sizeClass} rounded-full ${tone} font-extrabold text-[11px] flex items-center justify-center shrink-0 border border-white/30 shadow-2xs select-none`}
+      title={name}
+    >
+      {initials}
+    </div>
+  );
+}
+
 function isLikelySafariBrowser(): boolean {
   if (typeof navigator === 'undefined') return false;
   const ua = navigator.userAgent || '';
@@ -288,7 +374,7 @@ function isLikelySafariBrowser(): boolean {
 // Track active playing audio globally inside the page so playing a new note pauses the previous one
 let activeInboxAudioEl: HTMLAudioElement | null = null;
 
-function VoiceAudioPlayer({
+export function VoiceAudioPlayer({
   src,
   downloadUrl,
   declaredDurationSec,
@@ -550,9 +636,13 @@ export function GroupInboxPage({
 
   const [tabMode, setTabMode] = useState<'all' | 'deleted'>(initialDeletedOnly ? 'deleted' : 'all');
   const [searchText, setSearchText] = useState('');
+  const [groupListSearch, setGroupListSearch] = useState('');
   const [showGroupPicker, setShowGroupPicker] = useState(false);
+  const [isFullScreen, setIsFullScreen] = useState(true);
+  const [isRefreshing, setIsRefreshing] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [deletingMessageId, setDeletingMessageId] = useState<string | null>(null);
+  const [replyTarget, setReplyTarget] = useState<InboxMessageRecord | null>(null);
   const [composerText, setComposerText] = useState('');
   const [sendingMessage, setSendingMessage] = useState(false);
   const [purgingStickers, setPurgingStickers] = useState(false);
@@ -569,6 +659,7 @@ export function GroupInboxPage({
     isPdf?: boolean;
   } | null>(null);
 
+  const composerInputRef = useRef<HTMLInputElement | null>(null);
   const messageStreamRef = useRef<HTMLDivElement | null>(null);
   const selectedGroupIdRef = useRef(selectedGroupId);
   const tabModeRef = useRef(tabMode);
@@ -741,6 +832,7 @@ export function GroupInboxPage({
     setShowJumpToBottom(false);
     setUnreadBelowCount(0);
     setConfirmDeleteId(null);
+    setReplyTarget(null);
     isNearBottomRef.current = true;
     const t = setTimeout(() => loadMessages(selectedGroupId, { forceScrollBottom: true }), searchText ? 260 : 80);
     return () => clearTimeout(t);
@@ -882,6 +974,16 @@ export function GroupInboxPage({
               return next;
             });
           }
+          if (payload?.type === 'inbox:sender_avatar_updated' && payload.senderKey && payload.senderAvatarUrl) {
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.senderAvatarKey === payload.senderKey
+                  ? { ...m, senderAvatarUrl: payload.senderAvatarUrl }
+                  : m
+              )
+            );
+            return;
+          }
           if (payload?.type === 'inbox:message_removed') {
             if (payload.groupSummary?.id) {
               const summary = payload.groupSummary as InboxGroupSummary;
@@ -914,6 +1016,46 @@ export function GroupInboxPage({
     [groups, selectedGroupId]
   );
 
+  const filteredSidebarGroups = useMemo(() => {
+    const q = groupListSearch.trim().toLowerCase();
+    if (!q) return groups;
+    return groups.filter((g) => (g.name || '').toLowerCase().includes(q) || g.id.toLowerCase().includes(q));
+  }, [groups, groupListSearch]);
+
+  const handleRefreshActiveInbox = async () => {
+    if (isRefreshing) return;
+    setIsRefreshing(true);
+    try {
+      if (selectedGroupId) {
+        try {
+          const res = await callApiRef.current(
+            `/api/inbox/groups/${encodeURIComponent(selectedGroupId)}/refresh`,
+            'POST'
+          );
+          if (Array.isArray(res?.groups)) {
+            setGroups(res.groups);
+          }
+        } catch {
+          await loadInboxGroups();
+        }
+        await loadMessages(selectedGroupId, { forceScrollBottom: false });
+      } else {
+        await loadInboxGroups();
+      }
+      showNotificationRef.current(isBn ? 'ইনবক্স ও প্রোফাইল আপডেট হয়েছে!' : 'Inbox & profiles refreshed!');
+    } catch (err: any) {
+      showNotificationRef.current(err?.message || (isBn ? 'রিফ্রেশ ব্যর্থ হয়েছে' : 'Refresh failed'));
+    } finally {
+      setIsRefreshing(false);
+    }
+  };
+
+  const handleStartReply = (msg: InboxMessageRecord) => {
+    setReplyTarget(msg);
+    setConfirmDeleteId(null);
+    setTimeout(() => composerInputRef.current?.focus(), 40);
+  };
+
   const handleSendMessage = async (e: React.FormEvent) => {
     e.preventDefault();
     const text = composerText.trim();
@@ -923,8 +1065,10 @@ export function GroupInboxPage({
       await callApiRef.current('/api/moderation/send', 'POST', {
         groupId: selectedGroupId,
         text,
+        ...(replyTarget?.id ? { quotedMessageId: replyTarget.id } : {}),
       });
       setComposerText('');
+      setReplyTarget(null);
       setTimeout(() => loadMessages(selectedGroupId, { forceScrollBottom: true }), 350);
     } catch (err: any) {
       showNotificationRef.current(err.message);
@@ -1043,253 +1187,391 @@ export function GroupInboxPage({
 
   return (
     <section className="page active" id="inbox">
-      <div className="flex flex-col h-[85vh] min-h-[620px] max-h-[900px] bg-[#efeae2] rounded-3xl border border-slate-300 shadow-xl overflow-hidden relative">
-        {/* WhatsApp Chat Wallpaper Subtle Pattern overlay */}
-        <div
-          className="absolute inset-0 opacity-[0.07] pointer-events-none"
-          style={{
-            backgroundImage: `radial-gradient(#000 1px, transparent 1px)`,
-            backgroundSize: '24px 24px',
-          }}
-        />
-
-        {!selectedGroup ? (
-          <div className="flex-1 flex flex-col items-center justify-center p-8 text-center z-10">
-            <Inbox size={40} className="text-emerald-800/40 mb-3 animate-bounce" />
-            <h3 className="text-base font-extrabold text-slate-900">
-              {isBn ? 'রিয়েল-টাইম WhatsApp গ্রুপ ইনবক্স' : 'WhatsApp Group Inbox'}
-            </h3>
-            <p className="text-xs text-slate-600 mt-1 max-w-sm leading-relaxed">
-              {isBn
-                ? 'কানেক্টেড গ্রুপ পেজে যে কোনো গ্রুপের ওপর ৫ সেকেন্ড ক্লিক করে ধরে রাখলে সেই গ্রুপের ইনবক্স এখানে ওপেন হবে।'
-                : 'Hold/click and hold for 5 seconds on any group in the Connected Groups page to open its inbox here.'}
-            </p>
-            <button
-              type="button"
-              onClick={onBack}
-              className="mt-4 px-4 py-2 bg-emerald-700 text-white text-xs font-extrabold rounded-xl shadow-md"
-            >
-              {isBn ? 'ফিরে যান' : 'Go Back'}
-            </button>
-          </div>
-        ) : (
-          <>
-            {/* 1. WhatsApp Chat Header */}
-            <div className="px-3.5 py-2.5 bg-[#005c4b] text-white flex items-center justify-between gap-3 z-20 shadow-md">
-              <div className="flex items-center gap-3 min-w-0">
+      <div
+        className={
+          isFullScreen
+            ? 'fixed inset-0 z-[70] flex bg-[#efeae2] w-screen h-[100dvh] pt-[env(safe-area-inset-top,0px)] pb-[env(safe-area-inset-bottom,0px)] overflow-hidden'
+            : 'flex h-[85vh] min-h-[620px] max-h-[900px] bg-[#efeae2] rounded-3xl border border-slate-300 shadow-xl overflow-hidden relative'
+        }
+      >
+        {/* Desktop Split Sidebar (All Connected Groups in Full Screen) */}
+        {groups.length > 0 && (
+          <aside className="hidden lg:flex lg:flex-col w-72 shrink-0 bg-white border-r border-slate-200/90 z-20">
+            <div className="px-3.5 py-3 bg-[#005c4b] text-white flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
                 <button
                   type="button"
                   onClick={onBack}
                   className="w-9 h-9 rounded-full hover:bg-white/15 flex items-center justify-center text-white cursor-pointer shrink-0"
-                  aria-label="Back"
+                  title={isBn ? 'হোম পেজে ফিরুন' : 'Back to Dashboard'}
                 >
-                  <ArrowLeft size={18} />
+                  <ArrowLeft size={17} />
                 </button>
+                <div className="min-w-0">
+                  <div className="text-xs font-extrabold truncate">
+                    {isBn ? 'সার্ভার গ্রুপসমূহ' : 'Server Groups'}
+                  </div>
+                  <div className="text-[10px] text-emerald-100/85 tabular-nums">
+                    {groups.length} {isBn ? 'টি গ্রুপ' : 'groups'}
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={handleRefreshActiveInbox}
+                className="w-9 h-9 rounded-full hover:bg-white/15 flex items-center justify-center text-white cursor-pointer shrink-0"
+                title={isBn ? 'রিফ্রেশ' : 'Refresh'}
+              >
+                <RefreshCw size={14} className={isRefreshing || groupsLoading ? 'animate-spin' : ''} />
+              </button>
+            </div>
 
-                <GroupAvatarBadge
-                  name={selectedGroup.name}
-                  avatarUrl={selectedGroup.avatarUrl}
-                  apiBaseUrl={apiBaseUrl}
-                  sizeClass="w-10 h-10"
+            <div className="p-2 border-b border-slate-200 bg-slate-50">
+              <div className="relative">
+                <Search size={13} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none" />
+                <input
+                  type="text"
+                  value={groupListSearch}
+                  onChange={(e) => setGroupListSearch(e.target.value)}
+                  placeholder={isBn ? 'গ্রুপ খুঁজুন...' : 'Filter groups...'}
+                  className="w-full pl-8 pr-3 py-1.5 rounded-xl border border-slate-200 bg-white text-[11px] text-slate-800 focus:outline-none focus:border-emerald-600"
                 />
+              </div>
+            </div>
 
-                <div className="min-w-0 relative">
+            <div className="flex-1 overflow-y-auto divide-y divide-slate-100">
+              {filteredSidebarGroups.map((g) => {
+                const active = g.id === selectedGroupId;
+                return (
+                  <button
+                    key={g.id}
+                    type="button"
+                    onClick={() => setSelectedGroupId(g.id)}
+                    className={`w-full text-left px-3 py-2.5 flex items-center gap-2.5 transition-colors cursor-pointer ${
+                      active ? 'bg-emerald-50/90 border-l-3 border-emerald-600' : 'hover:bg-slate-50'
+                    }`}
+                  >
+                    <GroupAvatarBadge
+                      name={g.name}
+                      avatarUrl={g.avatarUrl}
+                      apiBaseUrl={apiBaseUrl}
+                      sizeClass="w-10 h-10"
+                    />
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center justify-between gap-1">
+                        <span className="text-xs font-extrabold text-slate-900 truncate">{g.name}</span>
+                        <span className="text-[10px] text-slate-500 tabular-nums shrink-0">
+                          {formatShortTime(g.lastMessageAt, isBn)}
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-slate-600 truncate mt-0.5">
+                        {g.lastMessageText || `${g.participants} ${isBn ? 'সদস্য' : 'members'}`}
+                      </div>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </aside>
+        )}
+
+        {/* Right Conversation Pane */}
+        <div className="flex-1 flex flex-col min-w-0 bg-[#efeae2] relative overflow-hidden">
+          {/* WhatsApp Chat Wallpaper Subtle Pattern overlay */}
+          <div
+            className="absolute inset-0 opacity-[0.07] pointer-events-none"
+            style={{
+              backgroundImage: `radial-gradient(#000 1px, transparent 1px)`,
+              backgroundSize: '24px 24px',
+            }}
+          />
+
+          {!selectedGroup ? (
+            <div className="flex-1 flex flex-col items-center justify-center p-8 text-center z-10">
+              <Inbox size={40} className="text-emerald-800/40 mb-3" />
+              <h3 className="text-base font-extrabold text-slate-900">
+                {isBn ? 'রিয়েল-টাইম WhatsApp গ্রুপ ইনবক্স' : 'WhatsApp Group Inbox'}
+              </h3>
+              <p className="text-xs text-slate-600 mt-1 max-w-sm leading-relaxed">
+                {groupsLoading
+                  ? isBn
+                    ? 'সার্ভারের গ্রুপ তালিকা লোড হচ্ছে...'
+                    : 'Loading server groups...'
+                  : isBn
+                  ? 'কানেক্টেড কোনো গ্রুপ সিলেক্ট করুন বা রিফ্রেশ বাটনে চাপ দিন।'
+                  : 'Select a connected group or press Refresh.'}
+              </p>
+              <div className="mt-4 flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleRefreshActiveInbox}
+                  className="px-4 py-2 min-h-[40px] bg-emerald-700 text-white text-xs font-extrabold rounded-xl shadow-md inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <RefreshCw size={14} className={isRefreshing || groupsLoading ? 'animate-spin' : ''} />
+                  <span>{isBn ? 'রিফ্রেশ করুন' : 'Refresh'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={onBack}
+                  className="px-4 py-2 min-h-[40px] bg-white border border-slate-300 text-slate-800 text-xs font-extrabold rounded-xl cursor-pointer"
+                >
+                  {isBn ? 'ফিরে যান' : 'Go Back'}
+                </button>
+              </div>
+            </div>
+          ) : (
+            <>
+              {/* 1. WhatsApp Chat Header */}
+              <div className="px-2.5 sm:px-3.5 py-2 bg-[#005c4b] text-white flex items-center justify-between gap-2 z-20 shadow-md">
+                <div className="flex items-center gap-2 min-w-0">
                   <button
                     type="button"
-                    onClick={() => setShowGroupPicker((v) => !v)}
-                    className="flex items-center gap-1 text-left cursor-pointer group"
-                    title={isBn ? 'অন্য গ্রুপ বেছে নিন' : 'Switch group'}
+                    onClick={onBack}
+                    className="w-10 h-10 rounded-full hover:bg-white/15 flex items-center justify-center text-white cursor-pointer shrink-0"
+                    aria-label="Back"
+                    title={isBn ? 'ফিরে যান' : 'Back'}
                   >
-                    <h3 className="text-sm font-extrabold text-white truncate max-w-[175px] sm:max-w-md">
-                      {selectedGroup.name}
-                    </h3>
-                    {groups.length > 1 && (
-                      <ChevronDown size={14} className="text-emerald-100 shrink-0 group-hover:translate-y-0.5 transition-transform" />
-                    )}
+                    <ArrowLeft size={18} />
                   </button>
-                  <div className="text-[11px] text-emerald-100/90 truncate tabular-nums">
-                    {selectedGroup.participants} {isBn ? 'সদস্য' : 'members'} ·{' '}
-                    {wsConnected ? (isBn ? 'রিয়েল-টাইম কানেক্টেড' : 'Live') : 'Syncing'}
-                  </div>
 
-                  {showGroupPicker && groups.length > 0 && (
-                    <div className="absolute left-0 top-full mt-2 w-64 sm:w-72 max-h-64 overflow-y-auto bg-white text-slate-900 rounded-2xl shadow-xl border border-slate-200 p-1.5 z-40">
-                      <div className="px-2.5 py-1 text-[10px] font-extrabold text-slate-500 uppercase tracking-wider">
-                        {isBn ? 'গ্রুপ পরিবর্তন করুন' : 'Switch Group'}
-                      </div>
-                      {groups.map((g) => (
-                        <button
-                          key={g.id}
-                          type="button"
-                          onClick={() => {
-                            setSelectedGroupId(g.id);
-                            setShowGroupPicker(false);
-                          }}
-                          className={`w-full text-left px-2.5 py-2 rounded-xl text-xs font-bold flex items-center justify-between gap-2 cursor-pointer ${
-                            g.id === selectedGroup.id
-                              ? 'bg-emerald-50 text-emerald-800'
-                              : 'hover:bg-slate-100 text-slate-800'
-                          }`}
-                        >
-                          <span className="truncate">{g.name}</span>
-                          <span className="text-[10px] font-mono text-slate-500 shrink-0">
-                            {g.totalStoredMessages}
-                          </span>
-                        </button>
-                      ))}
+                  <GroupAvatarBadge
+                    name={selectedGroup.name}
+                    avatarUrl={selectedGroup.avatarUrl}
+                    apiBaseUrl={apiBaseUrl}
+                    sizeClass="w-10 h-10"
+                  />
+
+                  <div className="min-w-0 relative">
+                    <button
+                      type="button"
+                      onClick={() => setShowGroupPicker((v) => !v)}
+                      className="flex items-center gap-1 text-left cursor-pointer group min-h-[32px]"
+                      title={isBn ? 'অন্য গ্রুপ বেছে নিন' : 'Switch group'}
+                    >
+                      <h3 className="text-sm font-extrabold text-white truncate max-w-[155px] sm:max-w-md">
+                        {selectedGroup.name}
+                      </h3>
+                      {groups.length > 1 && (
+                        <ChevronDown size={14} className="text-emerald-100 shrink-0 group-hover:translate-y-0.5 transition-transform" />
+                      )}
+                    </button>
+                    <div className="text-[11px] text-emerald-100/90 truncate tabular-nums">
+                      {selectedGroup.participants} {isBn ? 'সদস্য' : 'members'} ·{' '}
+                      {wsConnected ? (isBn ? 'লাইভ' : 'Live') : 'Syncing'}
                     </div>
+
+                    {showGroupPicker && groups.length > 0 && (
+                      <div className="fixed sm:absolute left-3 right-3 sm:left-0 sm:right-auto top-16 sm:top-full sm:mt-2 sm:w-80 max-h-[65vh] overflow-y-auto bg-white text-slate-900 rounded-2xl shadow-2xl border border-slate-200 p-1.5 z-50">
+                        <div className="px-2.5 py-1.5 flex items-center justify-between text-[10px] font-extrabold text-slate-500 uppercase tracking-wider">
+                          <span>{isBn ? 'গ্রুপ পরিবর্তন করুন' : 'Switch Group'}</span>
+                          <button
+                            type="button"
+                            onClick={() => setShowGroupPicker(false)}
+                            className="p-1 rounded-md hover:bg-slate-100 text-slate-500 cursor-pointer"
+                          >
+                            <X size={13} />
+                          </button>
+                        </div>
+                        {groups.map((g) => (
+                          <button
+                            key={g.id}
+                            type="button"
+                            onClick={() => {
+                              setSelectedGroupId(g.id);
+                              setShowGroupPicker(false);
+                            }}
+                            className={`w-full text-left px-2.5 py-2 rounded-xl text-xs font-bold flex items-center gap-2.5 cursor-pointer ${
+                              g.id === selectedGroup.id
+                                ? 'bg-emerald-50 text-emerald-800'
+                                : 'hover:bg-slate-100 text-slate-800'
+                            }`}
+                          >
+                            <GroupAvatarBadge
+                              name={g.name}
+                              avatarUrl={g.avatarUrl}
+                              apiBaseUrl={apiBaseUrl}
+                              sizeClass="w-8 h-8"
+                            />
+                            <span className="truncate flex-1">{g.name}</span>
+                            <span className="text-[10px] font-mono text-slate-500 shrink-0 tabular-nums">
+                              {g.totalStoredMessages}
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-1 shrink-0">
+                  <button
+                    type="button"
+                    disabled={purgingStickers}
+                    onClick={handlePurgeGroupStickers}
+                    className="min-h-[36px] px-2.5 py-1 rounded-xl text-[11px] font-extrabold border bg-amber-500/90 hover:bg-amber-500 text-white border-amber-300/60 cursor-pointer flex items-center gap-1 disabled:opacity-60"
+                    title={isBn ? 'এই গ্রুপের জমে থাকা আগের সব স্টিকার ১ ক্লিকে রিমুভ করুন' : 'Remove all previous stickers from this group in 1 click'}
+                  >
+                    {purgingStickers ? <Loader2 size={12} className="animate-spin" /> : <Trash2 size={12} />}
+                    <span className="hidden md:inline">{isBn ? 'সব স্টিকার রিমুভ' : 'Purge Stickers'}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setTabMode((m) => (m === 'all' ? 'deleted' : 'all'))}
+                    className={`min-h-[36px] px-2.5 py-1 rounded-xl text-[11px] font-extrabold border cursor-pointer tabular-nums ${
+                      tabMode === 'deleted'
+                        ? 'bg-rose-600 text-white border-rose-500'
+                        : 'bg-white/20 text-white border-white/25 hover:bg-white/30'
+                    }`}
+                    title="Toggle Deleted History"
+                  >
+                    <Trash2 size={13} className="inline mr-1" />
+                    {selectedGroup.deletedCount}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handleRefreshActiveInbox}
+                    disabled={isRefreshing}
+                    className="w-10 h-10 rounded-full hover:bg-white/15 flex items-center justify-center text-white cursor-pointer disabled:opacity-70"
+                    title={isBn ? 'মেসেজ ও প্রোফাইল রিফ্রেশ' : 'Refresh messages & profiles'}
+                  >
+                    <RefreshCw size={15} className={isRefreshing || messagesLoading ? 'animate-spin' : ''} />
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setIsFullScreen((fs) => !fs)}
+                    className="w-10 h-10 rounded-full hover:bg-white/15 flex items-center justify-center text-white cursor-pointer"
+                    title={isFullScreen ? (isBn ? 'ছোট ভিউ' : 'Exit Full Screen') : (isBn ? 'ফুল স্ক্রিন' : 'Full Screen')}
+                  >
+                    {isFullScreen ? <Minimize2 size={15} /> : <Maximize2 size={15} />}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => onLeaveGroup(selectedGroup.id, selectedGroup.name)}
+                    className="w-10 h-10 rounded-full hover:bg-rose-600/70 flex items-center justify-center text-white cursor-pointer"
+                    title="Leave Group from Server"
+                  >
+                    <LogOut size={15} />
+                  </button>
+                </div>
+              </div>
+
+              {/* 2. Search & Notice Bar */}
+              <div className="px-3.5 py-2 bg-[#f8f9fa] border-b border-slate-200 text-xs flex flex-wrap items-center justify-between gap-2 z-10">
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className="p-1 rounded-lg bg-emerald-100 text-emerald-800 shrink-0">
+                    <Pin size={12} className="rotate-45" />
+                  </span>
+                  <span className="truncate text-[11px] text-slate-700 font-semibold">
+                    {isBn
+                      ? 'যেকোনো মেসেজে রিপ্লাই বা ডিলিট বাটনে চাপ দিয়ে সরাসরি গ্রুপে কাজ করতে পারবেন।'
+                      : 'Tap Reply or Delete on any message to interact directly with the group.'}
+                  </span>
+                </div>
+                <div className="relative w-full sm:w-56 shrink-0">
+                  <Search size={13} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none" />
+                  <input
+                    type="text"
+                    value={searchText}
+                    onChange={(e) => setSearchText(e.target.value)}
+                    placeholder={isBn ? 'মেসেজ বা প্রেরক খুঁজুন...' : 'Search messages...'}
+                    className="w-full pl-7 pr-6 py-1 rounded-xl border border-slate-300 bg-white text-[11px] text-slate-800 focus:outline-none focus:border-emerald-600"
+                  />
+                  {searchText && (
+                    <button
+                      type="button"
+                      onClick={() => setSearchText('')}
+                      className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 cursor-pointer"
+                    >
+                      <X size={12} />
+                    </button>
                   )}
                 </div>
               </div>
 
-              <div className="flex items-center gap-1 shrink-0">
-                <button
-                  type="button"
-                  disabled={purgingStickers}
-                  onClick={handlePurgeGroupStickers}
-                  className="px-2.5 py-1 rounded-xl text-[11px] font-extrabold border bg-amber-500/90 hover:bg-amber-500 text-white border-amber-300/60 cursor-pointer flex items-center gap-1 disabled:opacity-60"
-                  title={isBn ? 'এই গ্রুপের জমে থাকা আগের সব স্টিকার ১ ক্লিকে রিমুভ করুন' : 'Remove all previous stickers from this group in 1 click'}
-                >
-                  {purgingStickers ? <Loader2 size={12} className="animate-spin" /> : <Trash2 size={12} />}
-                  <span className="hidden sm:inline">{isBn ? 'সব স্টিকার রিমুভ' : 'Purge Stickers'}</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => setTabMode((m) => (m === 'all' ? 'deleted' : 'all'))}
-                  className={`px-2.5 py-1 rounded-xl text-[11px] font-extrabold border cursor-pointer ${
-                    tabMode === 'deleted'
-                      ? 'bg-rose-600 text-white border-rose-500'
-                      : 'bg-white/20 text-white border-white/25 hover:bg-white/30'
-                  }`}
-                  title="Toggle Deleted History"
-                >
-                  <Trash2 size={13} className="inline mr-1" />
-                  {selectedGroup.deletedCount}
-                </button>
-
-                <button
-                  type="button"
-                  onClick={loadInboxGroups}
-                  className="w-9 h-9 rounded-full hover:bg-white/15 flex items-center justify-center text-white cursor-pointer"
-                  title="Refresh"
-                >
-                  <RefreshCw size={15} />
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => onLeaveGroup(selectedGroup.id, selectedGroup.name)}
-                  className="w-9 h-9 rounded-full hover:bg-rose-600/70 flex items-center justify-center text-white cursor-pointer"
-                  title="Leave Group from Server"
-                >
-                  <LogOut size={15} />
-                </button>
-              </div>
-            </div>
-
-            {/* 2. Search & Notice Bar */}
-            <div className="px-3.5 py-2 bg-[#f8f9fa] border-b border-slate-200 text-xs flex flex-wrap items-center justify-between gap-2 z-10">
-              <div className="flex items-center gap-2 min-w-0">
-                <span className="p-1 rounded-lg bg-emerald-100 text-emerald-800 shrink-0">
-                  <Pin size={12} className="rotate-45" />
-                </span>
-                <span className="truncate text-[11px] text-slate-700 font-semibold">
-                  {isBn
-                    ? 'যেকোনো মেসেজের নিচের ডিলিট আইকনে চাপ দিয়ে সরাসরি গ্রুপ থেকে মুছে ফেলতে পারবেন।'
-                    : 'Tap the delete icon on any message to delete it from the group.'}
-                </span>
-              </div>
-              <div className="relative w-full sm:w-56 shrink-0">
-                <Search size={13} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none" />
-                <input
-                  type="text"
-                  value={searchText}
-                  onChange={(e) => setSearchText(e.target.value)}
-                  placeholder={isBn ? 'মেসেজ বা প্রেরক খুঁজুন...' : 'Search messages...'}
-                  className="w-full pl-7 pr-6 py-1 rounded-xl border border-slate-300 bg-white text-[11px] text-slate-800 focus:outline-none focus:border-emerald-600"
-                />
-                {searchText && (
-                  <button
-                    type="button"
-                    onClick={() => setSearchText('')}
-                    className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 cursor-pointer"
-                  >
-                    <X size={12} />
-                  </button>
-                )}
-              </div>
-            </div>
-
-            {/* 3. Chat Messages Scrollable Stream */}
-            <div
-              ref={messageStreamRef}
-              onScroll={handleStreamScroll}
-              className="flex-1 overflow-y-auto p-4 space-y-3 z-10 custom-scrollbar relative"
-            >
-              {hasMore && (
-                <div className="flex justify-center pb-2">
-                  <button
-                    type="button"
-                    disabled={loadingOlder}
-                    onClick={() => loadMessages(selectedGroup.id, { appendOlder: true, cursor: nextCursor })}
-                    className="px-3 py-1 bg-white/90 border border-slate-300 text-xs font-bold text-emerald-800 rounded-full shadow-xs cursor-pointer"
-                  >
-                    {loadingOlder ? <Loader2 size={12} className="animate-spin inline mr-1" /> : null}
-                    {isBn ? 'আরও পুরোনো মেসেজ লোড করুন' : 'Load older messages'}
-                  </button>
-                </div>
-              )}
-
-              {messagesLoading && messages.length === 0 ? (
-                <div className="py-20 text-center text-xs font-bold text-slate-500 flex flex-col items-center gap-2">
-                  <Loader2 size={24} className="animate-spin text-emerald-700" />
-                  <span>{isBn ? 'ইনবক্স মেসেজ লোড হচ্ছে...' : 'Loading inbox messages...'}</span>
-                </div>
-              ) : messages.length === 0 ? (
-                <div className="py-16 px-4 text-center bg-white/90 rounded-2xl border border-slate-200 max-w-sm mx-auto shadow-sm">
-                  <Inbox size={30} className="mx-auto text-emerald-800/40 mb-2" />
-                  <div className="text-xs font-extrabold text-slate-900">
-                    {tabMode === 'deleted'
-                      ? isBn
-                        ? 'কোনো ডিলিটেড মেসেজ নেই'
-                        : 'No deleted messages'
-                      : isBn
-                      ? 'কোনো মেসেজ জমা হয়নি'
-                      : 'No messages captured yet'}
-                  </div>
-                  <p className="text-[11px] text-slate-500 mt-1">
-                    {isBn
-                      ? 'বট সংযুক্ত থাকার পর থেকে আগত মেসেজ এখানে সংরক্ষিত হবে।'
-                      : 'Live incoming messages will appear here automatically.'}
-                  </p>
-                </div>
-              ) : (
-                messages.map((msg) => {
-                  const isOut = Boolean(msg.fromMe);
-                  const mediaUrl = buildApiMediaUrl(msg.media?.mediaUrl, apiBaseUrl);
-                  const downloadUrl = buildApiMediaUrl(msg.media?.downloadUrl, apiBaseUrl);
-
-                  return (
-                    <div
-                      key={msg.id}
-                      className={`flex ${isOut ? 'justify-end' : 'justify-start'}`}
+              {/* 3. Chat Messages Scrollable Stream */}
+              <div
+                ref={messageStreamRef}
+                onScroll={handleStreamScroll}
+                className="flex-1 overflow-y-auto p-3 sm:p-4 space-y-3 z-10 custom-scrollbar relative"
+              >
+                {hasMore && (
+                  <div className="flex justify-center pb-2">
+                    <button
+                      type="button"
+                      disabled={loadingOlder}
+                      onClick={() => loadMessages(selectedGroup.id, { appendOlder: true, cursor: nextCursor })}
+                      className="px-3 py-1 bg-white/90 border border-slate-300 text-xs font-bold text-emerald-800 rounded-full shadow-xs cursor-pointer"
                     >
+                      {loadingOlder ? <Loader2 size={12} className="animate-spin inline mr-1" /> : null}
+                      {isBn ? 'আরও পুরোনো মেসেজ লোড করুন' : 'Load older messages'}
+                    </button>
+                  </div>
+                )}
+
+                {messagesLoading && messages.length === 0 ? (
+                  <div className="py-20 text-center text-xs font-bold text-slate-500 flex flex-col items-center gap-2">
+                    <Loader2 size={24} className="animate-spin text-emerald-700" />
+                    <span>{isBn ? 'ইনবক্স মেসেজ লোড হচ্ছে...' : 'Loading inbox messages...'}</span>
+                  </div>
+                ) : messages.length === 0 ? (
+                  <div className="py-16 px-4 text-center bg-white/90 rounded-2xl border border-slate-200 max-w-sm mx-auto shadow-sm">
+                    <Inbox size={30} className="mx-auto text-emerald-800/40 mb-2" />
+                    <div className="text-xs font-extrabold text-slate-900">
+                      {tabMode === 'deleted'
+                        ? isBn
+                          ? 'কোনো ডিলিটেড মেসেজ নেই'
+                          : 'No deleted messages'
+                        : isBn
+                        ? 'কোনো মেসেজ জমা হয়নি'
+                        : 'No messages captured yet'}
+                    </div>
+                    <p className="text-[11px] text-slate-500 mt-1">
+                      {isBn
+                        ? 'বট সংযুক্ত থাকার পর থেকে আগত মেসেজ এখানে সংরক্ষিত হবে।'
+                        : 'Live incoming messages will appear here automatically.'}
+                    </p>
+                  </div>
+                ) : (
+                  messages.map((msg) => {
+                    const isOut = Boolean(msg.fromMe);
+                    const mediaUrl = buildApiMediaUrl(msg.media?.mediaUrl, apiBaseUrl);
+                    const downloadUrl = buildApiMediaUrl(msg.media?.downloadUrl, apiBaseUrl);
+
+                    return (
                       <div
-                        className={`relative max-w-[85%] sm:max-w-[70%] p-2.5 rounded-2xl shadow-xs text-xs ${
-                          msg.isDeleted
-                            ? 'bg-rose-50 border border-rose-200 text-rose-950'
-                            : isOut
-                            ? 'bg-[#d9fdd3] text-slate-950 rounded-tr-xs'
-                            : 'bg-white text-slate-950 rounded-tl-xs'
-                        }`}
+                        key={msg.id}
+                        className={`flex items-end gap-2 ${isOut ? 'justify-end' : 'justify-start'}`}
                       >
                         {!isOut && (
-                          <div className="text-[11px] font-extrabold text-emerald-800 mb-0.5 flex items-center justify-between gap-2">
-                            <span>{msg.senderName}</span>
-                            <span className="text-[9px] font-mono opacity-70">@{msg.senderPhone}</span>
-                          </div>
+                          <SenderAvatarBadge
+                            name={msg.senderName}
+                            phone={msg.senderPhone}
+                            avatarUrl={msg.senderAvatarUrl}
+                            apiBaseUrl={apiBaseUrl}
+                            sizeClass="w-8 h-8"
+                            onPreview={(src, title) => setImageViewer({ src, title })}
+                          />
                         )}
+
+                        <div
+                          className={`relative max-w-[82%] sm:max-w-[70%] p-2.5 rounded-2xl shadow-xs text-xs ${
+                            msg.isDeleted
+                              ? 'bg-rose-50 border border-rose-200 text-rose-950'
+                              : isOut
+                              ? 'bg-[#d9fdd3] text-slate-950 rounded-br-xs'
+                              : 'bg-white text-slate-950 rounded-bl-xs'
+                          }`}
+                        >
+                          {!isOut && (
+                            <div className="text-[11px] font-extrabold text-emerald-800 mb-0.5 flex items-center justify-between gap-2">
+                              <span className="truncate">{msg.senderName}</span>
+                              <span className="text-[9px] font-mono opacity-70 shrink-0 tabular-nums">@{msg.senderPhone}</span>
+                            </div>
+                          )}
 
                         {msg.quotedMessage && (
                           <div className="mb-1.5 p-2 rounded-xl bg-black/5 border-l-3 border-emerald-600 text-[10.5px] text-slate-700">
@@ -1427,35 +1709,49 @@ export function GroupInboxPage({
                               </button>
                             </div>
                           ) : (
-                            <button
-                              type="button"
-                              onClick={() => setConfirmDeleteId(msg.id)}
-                              className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md transition-colors cursor-pointer ${
-                                msg.isDeleted
-                                  ? 'text-slate-500 hover:text-rose-700 hover:bg-rose-100/70'
-                                  : 'text-rose-600 hover:text-rose-800 hover:bg-rose-50 font-bold'
-                              }`}
-                              title={
-                                msg.isDeleted
-                                  ? isBn
-                                    ? 'ইনবক্স তালিকা থেকে সরান'
-                                    : 'Remove from inbox list'
-                                  : isBn
-                                  ? 'WhatsApp গ্রুপ থেকে সবার জন্য ডিলিট করুন'
-                                  : 'Delete from WhatsApp group'
-                              }
-                            >
-                              <Trash2 size={11} />
-                              <span>
-                                {msg.isDeleted
-                                  ? isBn
-                                    ? 'তালিকা থেকে সরান'
-                                    : 'Clear'
-                                  : isBn
-                                  ? 'ডিলিট'
-                                  : 'Delete'}
-                              </span>
-                            </button>
+                            <div className="flex items-center gap-1.5">
+                              {!msg.isDeleted && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleStartReply(msg)}
+                                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-emerald-700 hover:text-emerald-900 hover:bg-emerald-50 font-bold transition-colors cursor-pointer"
+                                  title={isBn ? 'এই মেসেজে রিপ্লাই করুন' : 'Reply to this message'}
+                                >
+                                  <CornerUpLeft size={11} />
+                                  <span>{isBn ? 'রিপ্লাই' : 'Reply'}</span>
+                                </button>
+                              )}
+
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteId(msg.id)}
+                                className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md transition-colors cursor-pointer ${
+                                  msg.isDeleted
+                                    ? 'text-slate-500 hover:text-rose-700 hover:bg-rose-100/70'
+                                    : 'text-rose-600 hover:text-rose-800 hover:bg-rose-50 font-bold'
+                                }`}
+                                title={
+                                  msg.isDeleted
+                                    ? isBn
+                                      ? 'ইনবক্স তালিকা থেকে সরান'
+                                      : 'Remove from inbox list'
+                                    : isBn
+                                    ? 'WhatsApp গ্রুপ থেকে সবার জন্য ডিলিট করুন'
+                                    : 'Delete from WhatsApp group'
+                                }
+                              >
+                                <Trash2 size={11} />
+                                <span>
+                                  {msg.isDeleted
+                                    ? isBn
+                                      ? 'তালিকা থেকে সরান'
+                                      : 'Clear'
+                                    : isBn
+                                    ? 'ডিলিট'
+                                    : 'Delete'}
+                                </span>
+                              </button>
+                            </div>
                           )}
 
                           <div className="flex items-center gap-1 shrink-0">
@@ -1464,99 +1760,124 @@ export function GroupInboxPage({
                           </div>
                         </div>
                       </div>
+
+                      {isOut && (
+                        <SenderAvatarBadge
+                          name={msg.senderName || 'Bot'}
+                          phone={msg.senderPhone}
+                          avatarUrl={msg.senderAvatarUrl}
+                          apiBaseUrl={apiBaseUrl}
+                          sizeClass="w-8 h-8"
+                          onPreview={(src, title) => setImageViewer({ src, title })}
+                        />
+                      )}
                     </div>
                   );
                 })
               )}
-            </div>
+              </div>
 
-            {showJumpToBottom && (
-              <button
-                type="button"
-                onClick={jumpToBottom}
-                className="absolute right-4 bottom-20 z-30 inline-flex items-center gap-1.5 px-3 py-2 rounded-full bg-[#005c4b] hover:bg-emerald-800 text-white text-[11px] font-extrabold shadow-lg border border-white/20 cursor-pointer"
-              >
-                <ArrowDown size={14} />
-                <span>
-                  {unreadBelowCount > 0
-                    ? isBn
-                      ? `নিচে যান (${unreadBelowCount})`
-                      : `Jump down (${unreadBelowCount})`
-                    : isBn
-                      ? 'নিচে যান'
-                      : 'Latest'}
-                </span>
-              </button>
-            )}
+              {showJumpToBottom && (
+                <button
+                  type="button"
+                  onClick={jumpToBottom}
+                  className="absolute right-4 bottom-24 z-30 inline-flex items-center gap-1.5 px-3 py-2 rounded-full bg-[#005c4b] hover:bg-emerald-800 text-white text-[11px] font-extrabold shadow-lg border border-white/20 cursor-pointer"
+                >
+                  <ArrowDown size={14} />
+                  <span>
+                    {unreadBelowCount > 0
+                      ? isBn
+                        ? `নিচে যান (${unreadBelowCount})`
+                        : `Jump down (${unreadBelowCount})`
+                      : isBn
+                        ? 'নিচে যান'
+                        : 'Latest'}
+                  </span>
+                </button>
+              )}
 
-            {/* 7. Bottom Message Composer */}
-            <form onSubmit={handleSendMessage} className="p-2.5 bg-[#f0f2f5] border-t border-slate-300 flex items-center gap-2 z-20">
-              <button
-                type="button"
-                onClick={() => showNotification(isBn ? 'ইমোজি প্যানেল' : 'Emoji picker')}
-                className="w-10 h-10 rounded-full hover:bg-slate-200 flex items-center justify-center text-slate-600 cursor-pointer shrink-0"
-              >
-                <Smile size={20} />
-              </button>
+              {/* Reply Preview Strip */}
+              {replyTarget && (
+                <div className="px-3 py-2 bg-[#f0f2f5] border-t border-slate-200 flex items-center justify-between gap-2 z-20">
+                  <div className="flex-1 min-w-0 pl-2.5 border-l-4 border-emerald-600">
+                    <div className="text-[11px] font-extrabold text-emerald-800 truncate">
+                      {isBn ? 'রিপ্লাই দিচ্ছেন:' : 'Replying to:'} {replyTarget.senderName}
+                    </div>
+                    <div className="text-[11px] text-slate-600 truncate">
+                      {replyTarget.text || `[${replyTarget.messageType}]`}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setReplyTarget(null)}
+                    className="w-8 h-8 rounded-full hover:bg-slate-200 flex items-center justify-center text-slate-500 cursor-pointer shrink-0"
+                    title={isBn ? 'বাতিল' : 'Cancel reply'}
+                  >
+                    <X size={15} />
+                  </button>
+                </div>
+              )}
 
-              <button
-                type="button"
-                onClick={() => showNotification(isBn ? 'অ্যাটাচমেন্ট অপশন' : 'Attachment')}
-                className="w-10 h-10 rounded-full hover:bg-slate-200 flex items-center justify-center text-slate-600 cursor-pointer shrink-0"
-              >
-                <Paperclip size={18} />
-              </button>
+              {/* 7. Bottom Message Composer */}
+              <form onSubmit={handleSendMessage} className="p-2.5 bg-[#f0f2f5] border-t border-slate-300 flex items-center gap-2 z-20">
+                <button
+                  type="button"
+                  onClick={() => showNotification(isBn ? 'ইমোজি প্যানেল' : 'Emoji picker')}
+                  className="w-10 h-10 rounded-full hover:bg-slate-200 flex items-center justify-center text-slate-600 cursor-pointer shrink-0"
+                >
+                  <Smile size={20} />
+                </button>
 
-              <input
-                type="text"
-                value={composerText}
-                onChange={(e) => setComposerText(e.target.value)}
-                placeholder={isBn ? 'একটি মেসেজ লিখুন...' : 'Type a message...'}
-                className="flex-1 min-h-[42px] px-4 py-2 rounded-xl border border-slate-300 bg-white text-xs text-slate-900 focus:outline-none focus:border-emerald-600 shadow-2xs"
-              />
+                <button
+                  type="button"
+                  onClick={() => showNotification(isBn ? 'অ্যাটাচমেন্ট অপশন' : 'Attachment')}
+                  className="w-10 h-10 rounded-full hover:bg-slate-200 flex items-center justify-center text-slate-600 cursor-pointer shrink-0"
+                >
+                  <Paperclip size={18} />
+                </button>
 
-              {composerText.trim() ? (
+                <input
+                  ref={composerInputRef}
+                  type="text"
+                  value={composerText}
+                  onChange={(e) => setComposerText(e.target.value)}
+                  placeholder={replyTarget ? (isBn ? 'রিপ্লাই মেসেজ লিখুন...' : 'Type your reply...') : (isBn ? 'একটি মেসেজ লিখুন...' : 'Type a message...')}
+                  className="flex-1 min-h-[42px] px-4 py-2 rounded-xl border border-slate-300 bg-white text-xs text-slate-900 focus:outline-none focus:border-emerald-600 shadow-2xs"
+                />
+
                 <button
                   type="submit"
-                  disabled={sendingMessage}
-                  className="w-10 h-10 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white flex items-center justify-center cursor-pointer shrink-0 shadow-sm"
+                  disabled={sendingMessage || !composerText.trim()}
+                  className="w-10 h-10 rounded-full bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white flex items-center justify-center cursor-pointer shrink-0 shadow-sm"
                 >
                   {sendingMessage ? <Loader2 size={16} className="animate-spin" /> : <Send size={16} className="ml-0.5" />}
                 </button>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => showNotification(isBn ? 'ভয়েস রেকর্ডিং চালু' : 'Voice recording')}
-                  className="w-10 h-10 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white flex items-center justify-center cursor-pointer shrink-0 shadow-sm"
-                >
-                  <Mic size={16} />
-                </button>
-              )}
-            </form>
-          </>
-        )}
+              </form>
+            </>
+          )}
+        </div>
       </div>
 
       {imageViewer && (
-        <div className="fixed inset-0 z-50 bg-black/90 flex flex-col" onClick={() => setImageViewer(null)}>
+        <div className="fixed inset-0 z-[90] bg-black/90 flex flex-col" onClick={() => setImageViewer(null)}>
           <div className="p-3 flex justify-between items-center bg-black/60 text-white border-b border-white/10" onClick={(e) => e.stopPropagation()}>
             <span className="text-xs font-bold">{imageViewer.title}</span>
-            <button type="button" onClick={() => setImageViewer(null)} className="w-8 h-8 rounded-lg bg-white/20 flex items-center justify-center">
+            <button type="button" onClick={() => setImageViewer(null)} className="w-8 h-8 rounded-lg bg-white/20 flex items-center justify-center cursor-pointer">
               <X size={16} />
             </button>
           </div>
           <div className="flex-1 flex items-center justify-center p-4">
-            <img src={imageViewer.src} alt="" referrerPolicy="no-referrer" className="max-h-[85vh] max-w-full object-contain" />
+            <img src={imageViewer.src} alt={imageViewer.title || 'Preview'} referrerPolicy="no-referrer" className="max-h-[85vh] max-w-full object-contain" />
           </div>
         </div>
       )}
 
       {docPreview && (
-        <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4" onClick={() => setDocPreview(null)}>
+        <div className="fixed inset-0 z-[90] bg-black/75 flex items-center justify-center p-4" onClick={() => setDocPreview(null)}>
           <div className="bg-white rounded-2xl w-full max-w-2xl overflow-hidden shadow-2xl" onClick={(e) => e.stopPropagation()}>
             <div className="p-3 border-b flex justify-between items-center bg-slate-100">
               <span className="text-xs font-extrabold">{docPreview.fileName}</span>
-              <button type="button" onClick={() => setDocPreview(null)} className="p-1 rounded-lg hover:bg-slate-200">
+              <button type="button" onClick={() => setDocPreview(null)} className="p-1 rounded-lg hover:bg-slate-200 cursor-pointer">
                 <X size={16} />
               </button>
             </div>

@@ -147,11 +147,19 @@ export interface InboxRealtimeEvent {
     | 'inbox:message_updated'
     | 'inbox:message_removed'
     | 'inbox:group_updated'
-    | 'inbox:storage_updated';
+    | 'inbox:storage_updated'
+    | 'inbox:sender_avatar_updated'
+    | 'private_inbox:chat_updated'
+    | 'private_inbox:message_new'
+    | 'private_inbox:message_updated'
+    | 'private_inbox:message_removed';
   groupId?: string;
+  chatId?: string;
   messageId?: string;
-  message?: InboxMessageRecord;
+  senderKey?: string;
+  message?: any;
   groupSummary?: InboxGroupSummary;
+  chatSummary?: any;
   stats?: InboxStorageStats;
   timestamp: number;
 }
@@ -237,7 +245,7 @@ export function setInboxIdentityResolver(fn: IdentityResolverFn) {
   externalIdentityResolver = fn;
 }
 
-function ensureInboxDirs() {
+export function ensureInboxDirs() {
   for (const dir of [INBOX_DIR, INBOX_MESSAGES_DIR, INBOX_MEDIA_DIR, INBOX_AVATARS_DIR]) {
     try {
       if (!fs.existsSync(dir)) {
@@ -257,18 +265,27 @@ function getGroupMessagesFilePath(groupId: string): string {
   return path.join(INBOX_MESSAGES_DIR, `${hashGroupId(groupId)}.json`);
 }
 
-function cleanJidUser(jid?: string | null): string {
+export function cleanJidUser(jid?: string | null): string {
   if (!jid) return '';
   return String(jid).split('@')[0].split(':')[0].trim();
 }
 
-function safeNormalizeJid(jid?: string | null): string {
+export function safeNormalizeJid(jid?: string | null): string {
   if (!jid) return '';
   try {
     return jidNormalizedUser(String(jid));
   } catch {
     return String(jid);
   }
+}
+
+export function resolveInboxIdentity(params: {
+  groupId: string;
+  senderJid?: string;
+  senderAltJid?: string;
+  pushName?: string | null;
+}) {
+  return externalIdentityResolver ? externalIdentityResolver(params) : {};
 }
 
 function loadInboxIndex() {
@@ -301,7 +318,7 @@ function loadInboxIndex() {
   }
 }
 
-async function writeCompactJsonSafeAsync(targetPath: string, payloadStr: string) {
+export async function writeCompactJsonSafeAsync(targetPath: string, payloadStr: string) {
   const tmp = `${targetPath}.tmp`;
   try {
     await fs.promises.writeFile(tmp, payloadStr, 'utf8');
@@ -316,7 +333,7 @@ async function writeCompactJsonSafeAsync(targetPath: string, payloadStr: string)
   }
 }
 
-function writeCompactJsonSafeSync(targetPath: string, payloadStr: string) {
+export function writeCompactJsonSafeSync(targetPath: string, payloadStr: string) {
   const tmp = `${targetPath}.tmp`;
   try {
     fs.writeFileSync(tmp, payloadStr, 'utf8');
@@ -461,7 +478,7 @@ export function subscribeInboxEvents(listener: EventListener): () => void {
   };
 }
 
-function emitInboxEvent(evt: InboxRealtimeEvent) {
+export function emitInboxEvent(evt: InboxRealtimeEvent) {
   for (const listener of eventListeners) {
     try {
       listener(evt);
@@ -472,7 +489,7 @@ function emitInboxEvent(evt: InboxRealtimeEvent) {
 // ---------------------------------------------------------------------------
 // CONTENT UNWRAPPING & TYPE EXTRACTION
 // ---------------------------------------------------------------------------
-function unwrapBaileysMessageContent(rawMsg: any): { content: any; isViewOnce: boolean; isEdited: boolean } {
+export function unwrapBaileysMessageContent(rawMsg: any): { content: any; isViewOnce: boolean; isEdited: boolean } {
   let cur = rawMsg;
   let isViewOnce = false;
   let isEdited = false;
@@ -516,7 +533,7 @@ function unwrapBaileysMessageContent(rawMsg: any): { content: any; isViewOnce: b
   return { content: cur, isViewOnce, isEdited };
 }
 
-function parseVCard(vcard?: string | null, fallbackName?: string): InboxContactCard {
+export function parseVCard(vcard?: string | null, fallbackName?: string): InboxContactCard {
   const raw = String(vcard || '');
   let displayName = (fallbackName || '').trim();
   let phone = '';
@@ -547,7 +564,7 @@ function parseVCard(vcard?: string | null, fallbackName?: string): InboxContactC
   };
 }
 
-function extractQuotedPreview(content: any): InboxQuotedPreview | undefined {
+export function extractQuotedPreview(content: any): InboxQuotedPreview | undefined {
   if (!content || typeof content !== 'object') return undefined;
   const ctxHolder =
     content.extendedTextMessage?.contextInfo ||
@@ -630,13 +647,13 @@ function summarizeMessageForGroupList(msg: InboxMessageRecord): string {
   }
 }
 
-function formatMessageTimestampMs(rawTs: any): number {
+export function formatMessageTimestampMs(rawTs: any): number {
   const num = Number(rawTs || 0);
   if (!Number.isFinite(num) || num <= 0) return Date.now();
   return num < 10_000_000_000 ? num * 1000 : num;
 }
 
-function sanitizeExtFromMimeOrName(mimeType?: string, fileName?: string, fallbackType?: InboxMessageType): string {
+export function sanitizeExtFromMimeOrName(mimeType?: string, fileName?: string, fallbackType?: InboxMessageType): string {
   if (fileName) {
     const ext = path.extname(fileName).toLowerCase().replace(/[^a-z0-9.]/g, '');
     if (ext && ext.length >= 2 && ext.length <= 8) return ext;
@@ -1266,6 +1283,18 @@ export async function captureIncomingGroupMessages(
         declaredSize: media.fileSize,
       });
     }
+
+    if (sock) {
+      const sKey = resolveSenderAvatarKey(senderPhone, senderJid, senderAltJid);
+      if (sKey) {
+        enqueueSenderAvatarFetches(sock, [
+          {
+            key: sKey,
+            jids: [senderAltJid, senderJid, /^\d{8,15}$/.test(senderPhone) ? `${senderPhone}@s.whatsapp.net` : ''].filter(Boolean) as string[],
+          },
+        ]);
+      }
+    }
   }
 }
 
@@ -1275,8 +1304,9 @@ export function captureBotOutgoingGroupMessage(params: {
   messageId?: string;
   senderJid?: string;
   text: string;
+  quotedMessage?: InboxQuotedPreview;
 }) {
-  const { groupId, messageId, senderJid, text } = params;
+  const { groupId, messageId, senderJid, text, quotedMessage } = params;
   if (!groupId || !groupId.endsWith('@g.us') || !text.trim()) return;
   loadInboxIndex();
   const id = messageId || `bot_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
@@ -1298,6 +1328,7 @@ export function captureBotOutgoingGroupMessage(params: {
     messageType: 'text',
     rawMessageKind: 'botOutgoingMessage',
     text: text.trim(),
+    ...(quotedMessage ? { quotedMessage } : {}),
     isDeleted: false,
     isImportant: false,
     source: 'bot_outgoing',
@@ -1844,6 +1875,270 @@ export function resolveSafeGroupAvatarFile(groupId: string): string | null {
     return null;
   }
   return resolved;
+}
+
+// ---------------------------------------------------------------------------
+// SENDER / CONTACT PROFILE PICTURE CACHE (SHARED ACROSS GROUP & PRIVATE INBOX)
+// ---------------------------------------------------------------------------
+const SENDER_AVATARS_META_PATH = path.join(INBOX_DIR, 'sender_avatars.json');
+const SENDER_AVATAR_READY_TTL_MS = 24 * 60 * 60 * 1000;
+const SENDER_AVATAR_NONE_TTL_MS = 6 * 60 * 60 * 1000;
+const MAX_PENDING_SENDER_AVATARS = 180;
+
+interface SenderAvatarCacheEntry {
+  key: string;
+  status: 'ready' | 'none';
+  relPath?: string;
+  fetchedAt: number;
+}
+
+let senderAvatarsLoaded = false;
+let senderAvatarsMap: Record<string, SenderAvatarCacheEntry> = {};
+let senderAvatarsFlushTimer: ReturnType<typeof setTimeout> | null = null;
+
+function loadSenderAvatarsMap() {
+  if (senderAvatarsLoaded) return;
+  senderAvatarsLoaded = true;
+  ensureInboxDirs();
+  try {
+    if (fs.existsSync(SENDER_AVATARS_META_PATH)) {
+      const raw = JSON.parse(fs.readFileSync(SENDER_AVATARS_META_PATH, 'utf8'));
+      if (raw && typeof raw === 'object') {
+        senderAvatarsMap = raw;
+      }
+    }
+  } catch {}
+}
+
+function scheduleSaveSenderAvatars() {
+  if (senderAvatarsFlushTimer) return;
+  senderAvatarsFlushTimer = setTimeout(() => {
+    senderAvatarsFlushTimer = null;
+    try {
+      ensureInboxDirs();
+      writeCompactJsonSafeAsync(SENDER_AVATARS_META_PATH, JSON.stringify(senderAvatarsMap)).catch(() => {});
+    } catch {}
+  }, 1500);
+}
+
+export function resolveSenderAvatarKey(
+  senderPhone?: string | null,
+  senderJid?: string | null,
+  senderAltJid?: string | null
+): string {
+  const cleanPhone = String(senderPhone || '').replace(/[^\dA-Za-z._-]/g, '').trim();
+  if (/^\d{7,16}$/.test(cleanPhone)) return cleanPhone;
+  const altUser = cleanJidUser(senderAltJid).replace(/[^\dA-Za-z._-]/g, '');
+  if (altUser && altUser !== 'unknown' && altUser !== 'BOT') return altUser;
+  const jidUser = cleanJidUser(senderJid).replace(/[^\dA-Za-z._-]/g, '');
+  if (jidUser && jidUser !== 'unknown' && jidUser !== 'BOT') return jidUser;
+  if (cleanPhone && cleanPhone !== 'unknown' && cleanPhone !== 'member') return cleanPhone;
+  return '';
+}
+
+export function getSenderAvatarStatus(senderKey: string): { status: 'ready' | 'none' | 'missing'; relPath?: string } {
+  if (!senderKey) return { status: 'missing' };
+  loadSenderAvatarsMap();
+  const entry = senderAvatarsMap[senderKey];
+  if (!entry) return { status: 'missing' };
+  if (entry.status === 'ready' && entry.relPath) {
+    const full = path.resolve(INBOX_AVATARS_DIR, entry.relPath);
+    if (full.startsWith(path.resolve(INBOX_AVATARS_DIR) + path.sep) && fs.existsSync(full)) {
+      return { status: 'ready', relPath: entry.relPath };
+    }
+    return { status: 'missing' };
+  }
+  return { status: entry.status };
+}
+
+export function resolveSafeSenderAvatarFile(senderKey: string): string | null {
+  const st = getSenderAvatarStatus(senderKey);
+  if (st.status !== 'ready' || !st.relPath) return null;
+  const baseDir = path.resolve(INBOX_AVATARS_DIR);
+  const resolved = path.resolve(baseDir, st.relPath);
+  if (!resolved.startsWith(baseDir + path.sep)) return null;
+  return fs.existsSync(resolved) ? resolved : null;
+}
+
+interface PendingSenderAvatarTask {
+  sock: WASocket;
+  key: string;
+  jids: string[];
+  force?: boolean;
+}
+
+const pendingSenderAvatarQueue: PendingSenderAvatarTask[] = [];
+const queuedSenderAvatarKeys = new Set<string>();
+let senderAvatarWorkerRunning = false;
+
+export function enqueueSenderAvatarFetches(
+  sock: WASocket | null,
+  candidates: Array<{ key: string; jids: string[] }>,
+  force = false
+) {
+  if (!sock || !sock.authState?.creds?.registered) return;
+  if (isInboxDiskLow(14)) return;
+  loadSenderAvatarsMap();
+  const now = Date.now();
+
+  for (const item of candidates) {
+    const key = String(item.key || '').trim();
+    if (!key || queuedSenderAvatarKeys.has(key)) continue;
+    const validJids = Array.from(
+      new Set(
+        (item.jids || [])
+          .map((j) => safeNormalizeJid(j))
+          .filter((j) => j && j !== 'BOT' && j !== 'unknown' && !j.endsWith('@g.us') && j.includes('@'))
+      )
+    );
+    if (validJids.length === 0) continue;
+
+    if (!force) {
+      const existing = senderAvatarsMap[key];
+      if (existing) {
+        const ttl = existing.status === 'ready' ? SENDER_AVATAR_READY_TTL_MS : SENDER_AVATAR_NONE_TTL_MS;
+        const fileOk =
+          existing.status === 'none' ||
+          (existing.relPath && fs.existsSync(path.resolve(INBOX_AVATARS_DIR, existing.relPath)));
+        if (fileOk && now - existing.fetchedAt < ttl) {
+          continue;
+        }
+      }
+    }
+
+    if (pendingSenderAvatarQueue.length >= MAX_PENDING_SENDER_AVATARS) {
+      const dropped = pendingSenderAvatarQueue.shift();
+      if (dropped) queuedSenderAvatarKeys.delete(dropped.key);
+    }
+    queuedSenderAvatarKeys.add(key);
+    pendingSenderAvatarQueue.push({ sock, key, jids: validJids, force });
+  }
+
+  if (!senderAvatarWorkerRunning && pendingSenderAvatarQueue.length > 0) {
+    void pumpSenderAvatarQueue();
+  }
+}
+
+async function pumpSenderAvatarQueue() {
+  if (senderAvatarWorkerRunning) return;
+  senderAvatarWorkerRunning = true;
+  try {
+    ensureInboxDirs();
+    while (pendingSenderAvatarQueue.length > 0) {
+      const task = pendingSenderAvatarQueue.shift()!;
+      try {
+        if (isInboxDiskLow(12)) continue;
+        let picUrl: string | undefined;
+        for (const jid of task.jids) {
+          try {
+            const candidateUrl = await Promise.race([
+              task.sock.profilePictureUrl(jid, 'image'),
+              new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), 5000)),
+            ]);
+            if (candidateUrl && typeof candidateUrl === 'string' && /^https?:\/\//i.test(candidateUrl)) {
+              picUrl = candidateUrl;
+              break;
+            }
+          } catch {}
+        }
+
+        if (!picUrl) {
+          senderAvatarsMap[task.key] = {
+            key: task.key,
+            status: 'none',
+            fetchedAt: Date.now(),
+          };
+          scheduleSaveSenderAvatars();
+          continue;
+        }
+
+        const res = await fetch(picUrl, { signal: AbortSignal.timeout(7000) });
+        if (!res.ok) continue;
+        const buf = Buffer.from(await res.arrayBuffer());
+        if (buf.length === 0 || buf.length > 3 * 1024 * 1024) continue;
+
+        const relName = `u_${crypto.createHash('sha1').update(task.key).digest('hex').slice(0, 20)}.jpg`;
+        const targetPath = path.resolve(INBOX_AVATARS_DIR, relName);
+        if (!targetPath.startsWith(path.resolve(INBOX_AVATARS_DIR) + path.sep)) continue;
+
+        const tmp = `${targetPath}.tmp`;
+        await fs.promises.writeFile(tmp, buf);
+        await fs.promises.rename(tmp, targetPath);
+
+        senderAvatarsMap[task.key] = {
+          key: task.key,
+          status: 'ready',
+          relPath: relName,
+          fetchedAt: Date.now(),
+        };
+        scheduleSaveSenderAvatars();
+
+        emitInboxEvent({
+          type: 'inbox:sender_avatar_updated',
+          senderKey: task.key,
+          timestamp: Date.now(),
+        });
+      } catch {
+      } finally {
+        queuedSenderAvatarKeys.delete(task.key);
+      }
+
+      await new Promise((r) => setTimeout(r, 180));
+    }
+  } finally {
+    senderAvatarWorkerRunning = false;
+  }
+}
+
+export function enqueueSenderAvatarsForInboxMessages(sock: WASocket | null, records: InboxMessageRecord[], force = false) {
+  if (!sock || !Array.isArray(records) || records.length === 0) return;
+  const seen = new Set<string>();
+  const batch: Array<{ key: string; jids: string[] }> = [];
+  for (const r of records) {
+    const sKey = resolveSenderAvatarKey(r.senderPhone, r.senderJid, r.senderAltJid);
+    if (!sKey || seen.has(sKey)) continue;
+    seen.add(sKey);
+    const jids: string[] = [];
+    if (r.senderAltJid) jids.push(r.senderAltJid);
+    if (r.senderJid && r.senderJid !== 'BOT' && r.senderJid !== 'unknown') jids.push(r.senderJid);
+    if (/^\d{7,16}$/.test(r.senderPhone || '')) jids.push(`${r.senderPhone}@s.whatsapp.net`);
+    if (jids.length > 0) batch.push({ key: sKey, jids });
+  }
+  enqueueSenderAvatarFetches(sock, batch, force);
+}
+
+export async function forceRefreshGroupInboxData(sock: WASocket | null, groupId: string) {
+  loadInboxIndex();
+  if (!sock || !sock.authState?.creds?.registered || !groupId) return;
+  const entry = inboxIndex.groups[groupId];
+  if (entry) {
+    entry.avatarFetchedAt = 0;
+  }
+  await refreshGroupAvatarsInBackground(sock, [groupId]).catch(() => {});
+  const records = loadGroupMessages(groupId);
+  enqueueSenderAvatarsForInboxMessages(sock, records.slice(-50), false);
+}
+
+export function buildBaileysQuotedFromRecord(
+  remoteJid: string,
+  record: Pick<InboxMessageRecord, 'id' | 'fromMe' | 'senderJid' | 'rawParticipant' | 'text' | 'messageType'>
+): proto.IWebMessageInfo {
+  const isGroup = remoteJid.endsWith('@g.us');
+  const participant =
+    isGroup && !record.fromMe
+      ? record.rawParticipant || (record.senderJid && record.senderJid !== 'unknown' ? record.senderJid : undefined)
+      : undefined;
+  return {
+    key: {
+      remoteJid,
+      id: record.id,
+      fromMe: Boolean(record.fromMe),
+      ...(participant ? { participant } : {}),
+    },
+    message: {
+      conversation: record.text || `[${record.messageType || 'message'}]`,
+    },
+  };
 }
 
 // ---------------------------------------------------------------------------

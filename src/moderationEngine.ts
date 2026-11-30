@@ -9,6 +9,10 @@ import {
   markInboxMessageDeleted,
   setInboxIdentityResolver,
 } from './inboxStore.ts';
+import {
+  captureBotOutgoingPrivateMessage,
+  markPrivateMessageDeleted,
+} from './privateInboxStore.ts';
 
 const DB_PATH = MODERATION_DB_PATH;
 const ACTIVE_PROBLEMS_PATH = path.join(DATA_DIR, 'active_problems.json');
@@ -2454,16 +2458,28 @@ export async function safeSendMessage(
 
     const sentMsg = await sock.sendMessage(jid, preparedContent, options);
 
-    if (jid.endsWith('@g.us') && !preparedContent?.delete) {
+    if (!preparedContent?.delete) {
       const outText = String(preparedContent?.text || preparedContent?.caption || '').trim();
       if (outText) {
-        captureBotOutgoingGroupMessage({
-          groupId: jid,
-          groupName: getCachedGroupMetadataSync(jid)?.subject,
-          messageId: sentMsg?.key?.id || undefined,
-          senderJid: sock?.user?.id,
-          text: outText,
-        });
+        if (jid.endsWith('@g.us')) {
+          captureBotOutgoingGroupMessage({
+            groupId: jid,
+            groupName: getCachedGroupMetadataSync(jid)?.subject,
+            messageId: sentMsg?.key?.id || undefined,
+            senderJid: sock?.user?.id,
+            text: outText,
+            quotedMessage: options?.quotedPreview,
+          });
+        } else if (jid.endsWith('@s.whatsapp.net') || jid.endsWith('@lid')) {
+          captureBotOutgoingPrivateMessage({
+            chatId: jid,
+            messageId: sentMsg?.key?.id || undefined,
+            senderJid: sock?.user?.id,
+            text: outText,
+            quotedMessage: options?.quotedPreview,
+            source: options?.isDashboardOutgoing ? 'dashboard_outgoing' : 'bot_outgoing',
+          });
+        }
       }
     }
 
@@ -5439,6 +5455,44 @@ export async function deleteMessageSafely(
 
   console.error('[Delete Message FAILED]:', lastErr?.message || lastErr);
   return false;
+}
+
+export async function deletePrivateMessageFromServer(
+  sock: WASocket | null | undefined,
+  chatId: string,
+  record: { id: string; fromMe?: boolean }
+): Promise<{ success: boolean; statusCode?: number; error?: string }> {
+  if (!sock || !sock.user || !sock.authState?.creds?.registered) {
+    return { success: false, statusCode: 503, error: 'WhatsApp বট বর্তমানে কানেক্টেড নেই।' };
+  }
+  if (!chatId || !record?.id) {
+    return { success: false, statusCode: 400, error: 'সঠিক chatId ও messageId প্রয়োজন।' };
+  }
+  if (!record.fromMe) {
+    return {
+      success: false,
+      statusCode: 403,
+      error: 'প্রাইভেট চ্যাটে অন্যজনের পাঠানো মেসেজ WhatsApp থেকে সবার জন্য ডিলিট করা যায় না; শুধু সার্ভার তালিকা থেকে সরানো যাবে।',
+    };
+  }
+  try {
+    await sock.sendMessage(chatId, {
+      delete: {
+        remoteJid: chatId,
+        fromMe: true,
+        id: record.id,
+      },
+    });
+    await markPrivateMessageDeleted(
+      chatId,
+      record.id,
+      'server_dashboard',
+      'সার্ভার থেকে ডিলিট করা হয়েছে (Delete for Everyone)'
+    );
+    return { success: true };
+  } catch (err: any) {
+    return { success: false, statusCode: 500, error: err?.message || 'মেসেজ ডিলিট করা যায়নি।' };
+  }
 }
 
 export async function deleteGroupMessageFromServer(
