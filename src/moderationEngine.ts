@@ -1492,6 +1492,32 @@ function findRestrictionEntry(
 
 const recentExtendedMsgIds = new Map<string, number>();
 const expiringRestrictionKeys = new Set<string>();
+const pendingUnblockNotices: Array<{
+  groupId: string;
+  text: string;
+  mentions: string[];
+  queuedAt: number;
+}> = [];
+
+function buildRestrictionMentions(senderJid?: string, altJid?: string): string[] {
+  return Array.from(
+    new Set(
+      [senderJid ? normalizeJid(senderJid) : '', altJid ? normalizeJid(altJid) : ''].filter(Boolean)
+    )
+  );
+}
+
+function queuePendingUnblockNotice(groupId: string, text: string, mentions: string[]) {
+  pendingUnblockNotices.push({
+    groupId,
+    text,
+    mentions,
+    queuedAt: Date.now(),
+  });
+  if (pendingUnblockNotices.length > 100) {
+    pendingUnblockNotices.splice(0, pendingUnblockNotices.length - 100);
+  }
+}
 
 function formatRestrictionExpirySummary(user: RestrictedUser): string {
   const baseMins = Math.max(
@@ -1529,18 +1555,23 @@ function liftExpiredRestriction(
     reason: `সাময়িক রেস্ট্রিকশনের মেয়াদ শেষ হয়েছে (${durationLabel} — Auto Lifted)`,
   });
 
+  const mentions = buildRestrictionMentions(restriction.senderJid, restriction.altJid);
+  const noticeText = `🔔 *মেসেজিং বিরতি সমাপ্ত*\n\n👤 @${restriction.senderPhone}\n✅ আপনার ${durationLabel} সাময়িক নীরবতার সময় শেষ হয়েছে। এখন থেকে পুনরায় গ্রুপে মেসেজ পাঠাতে পারবেন।`;
   const activeGetter = sockGetter || globalSocketGetter;
-  if (activeGetter) {
-    const sock = activeGetter();
-    if (sock && sock.authState?.creds?.registered) {
-      const settings = getSettings();
-      if (!settings.silentModeration) {
-        safeSendMessage(sock, restriction.groupId, {
-          text: `🔔 *মেসেজিং বিরতি সমাপ্ত*\n\n👤 @${restriction.senderPhone}\n✅ আপনার ${durationLabel} সাময়িক নীরবতার সময় শেষ হয়েছে। এখন থেকে পুনরায় গ্রুপে মেসেজ পাঠাতে পারবেন।`,
-          mentions: [restriction.senderJid],
-        }).catch(() => {});
-      }
-    }
+  const sock = activeGetter ? activeGetter() : null;
+  if (sock && sock.authState?.creds?.registered) {
+    safeSendMessage(sock, restriction.groupId, {
+      text: noticeText,
+      ...(mentions.length > 0 ? { mentions } : {}),
+    })
+      .then((sent) => {
+        if (!sent) queuePendingUnblockNotice(restriction.groupId, noticeText, mentions);
+      })
+      .catch(() => {
+        queuePendingUnblockNotice(restriction.groupId, noticeText, mentions);
+      });
+  } else {
+    queuePendingUnblockNotice(restriction.groupId, noticeText, mentions);
   }
 }
 
@@ -1743,7 +1774,8 @@ export function unrestrictUser(
   groupId: string,
   senderJid: string,
   extraJids: string[] = [],
-  quotedMsg?: any
+  quotedMsg?: any,
+  options?: { silent?: boolean }
 ): boolean {
   if (!db.restrictedUsers) return false;
 
@@ -1769,22 +1801,34 @@ export function unrestrictUser(
       reason: 'সাময়িক মেসেজ ব্লক তুলে নেওয়া হয়েছে (Manual Unblock)',
     });
 
-    if (globalSocketGetter) {
-      const sock = globalSocketGetter();
+    if (!options?.silent) {
       const settings = getSettings();
-      if (sock && sock.authState?.creds?.registered && !settings.silentModeration) {
-        const hideName = Boolean(settings.hideNameOnDelete);
+      const hideName = Boolean(settings.hideNameOnDelete);
+      const mentions = hideName
+        ? []
+        : buildRestrictionMentions(lastRestriction.senderJid, lastRestriction.altJid);
+      const noticeText = hideName
+        ? `✅ *মেসেজ ব্লক প্রত্যাহার*\n\nসদস্য এখন থেকে আবার স্বাভাবিকভাবে গ্রুপে মেসেজ পাঠাতে পারবেন।`
+        : `✅ *মেসেজ ব্লক প্রত্যাহার*\n\n👤 @${lastRestriction.senderPhone}\nএখন থেকে আপনি আবার স্বাভাবিকভাবে গ্রুপে মেসেজ পাঠাতে পারবেন।`;
+      const sock = globalSocketGetter ? globalSocketGetter() : null;
+      if (sock && sock.authState?.creds?.registered) {
         safeSendMessage(
           sock,
           groupId,
           {
-            text: hideName
-              ? `✅ *মেসেজ ব্লক প্রত্যাহার*\n\nসদস্য এখন থেকে আবার স্বাভাবিকভাবে গ্রুপে মেসেজ পাঠাতে পারবেন।`
-              : `✅ *মেসেজ ব্লক প্রত্যাহার*\n\n👤 @${lastRestriction.senderPhone}\nএখন থেকে আপনি আবার স্বাভাবিকভাবে গ্রুপে মেসেজ পাঠাতে পারবেন।`,
-            ...(hideName ? {} : { mentions: [lastRestriction.senderJid] }),
+            text: noticeText,
+            ...(mentions.length > 0 ? { mentions } : {}),
           },
           quotedMsg ? { quoted: quotedMsg } : undefined
-        ).catch(() => {});
+        )
+          .then((sent) => {
+            if (!sent) queuePendingUnblockNotice(groupId, noticeText, mentions);
+          })
+          .catch(() => {
+            queuePendingUnblockNotice(groupId, noticeText, mentions);
+          });
+      } else {
+        queuePendingUnblockNotice(groupId, noticeText, mentions);
       }
     }
 
@@ -1847,12 +1891,26 @@ export function startRestrictedUsersMonitor(sockGetter?: () => WASocket | null) 
   }
 
   setInterval(() => {
-    if (!db.restrictedUsers) return;
     const now = Date.now();
+    const activeGetter = sockGetter || globalSocketGetter;
+    const sock = activeGetter ? activeGetter() : null;
+
+    if (pendingUnblockNotices.length > 0 && sock && sock.authState?.creds?.registered) {
+      const batch = pendingUnblockNotices.splice(0, 5);
+      for (const item of batch) {
+        if (now - item.queuedAt > 30 * 60 * 1000) continue;
+        safeSendMessage(sock, item.groupId, {
+          text: item.text,
+          ...(item.mentions.length > 0 ? { mentions: item.mentions } : {}),
+        }).catch(() => {});
+      }
+    }
+
+    if (!db.restrictedUsers) return;
     for (const [key, user] of Object.entries(db.restrictedUsers)) {
       if (now >= user.expiresAt) {
         console.log(`[Individual Mute] Restriction expired for @${user.senderPhone} in ${user.groupName}. Auto-lifted.`);
-        liftExpiredRestriction(key, user, sockGetter || globalSocketGetter || undefined);
+        liftExpiredRestriction(key, user, activeGetter || undefined);
       }
     }
   }, 5000);
@@ -7451,7 +7509,7 @@ export async function processIncomingMessage(sock: WASocket, msg: proto.IWebMess
     // Group Admins are never restricted if Admin Shield is active
     if (isSenderAdmin && settings.adminShield) {
       console.log(`[Individual Mute] @${cleanPhone} is an Admin with Admin Shield active. Lifting restriction.`);
-      unrestrictUser(remoteJid, canonicalSender, [senderJid, senderAltJid]);
+      unrestrictUser(remoteJid, canonicalSender, [senderJid, senderAltJid], undefined, { silent: true });
     } else {
       const extendedRes = extendRestrictionBySeconds(
         remoteJid,
