@@ -575,15 +575,23 @@ const botState: BotState = {
   lastError: null,
 };
 
+const PAIRING_CODE_VALIDITY_SEC = 120;
+const PAIRING_COOLDOWN_SEC = 60;
+const WA_VERSION_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+
 let currentSock: WASocket | null = null;
 let activeSocketToken = 0;
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+let pairingExpiryTimer: ReturnType<typeof setTimeout> | null = null;
 let isRestoringSession = false;
+let pairingVerifyPending = false;
 let pairingInFlightPromise: Promise<{ pairingCode: string; qrCode: string }> | null = null;
 let pairingInFlightPhone = '';
 let manualDisconnect = false;
 let reconnectAttempts = 0;
 let lastPairingRequestAt = 0;
+let pendingCredsSavePromise: Promise<void> = Promise.resolve();
+let cachedWaVersion: { version: [number, number, number]; fetchedAt: number } | null = null;
 const logger = pino({ level: 'silent' });
 
 const recentlyLeftGroups = new Map<string, number>();
@@ -841,6 +849,92 @@ function clearReconnectTimer() {
   }
 }
 
+function clearPairingExpiryTimer() {
+  if (pairingExpiryTimer) {
+    clearTimeout(pairingExpiryTimer);
+    pairingExpiryTimer = null;
+  }
+}
+
+function isSocketAlive(sock: WASocket | null): boolean {
+  if (!sock) return false;
+  const ws = (sock as any).ws;
+  if (!ws) return false;
+  return Boolean(ws.isOpen || ws.isConnecting);
+}
+
+function getPairingTimingFields() {
+  const now = Date.now();
+  const pairingExpiresAt =
+    botState.status === 'pairing' && botState.pairingStartedAt > 0
+      ? botState.pairingStartedAt + PAIRING_CODE_VALIDITY_SEC * 1000
+      : 0;
+  const remainingSeconds =
+    pairingExpiresAt > now ? Math.max(0, Math.ceil((pairingExpiresAt - now) / 1000)) : 0;
+
+  const cooldownUntil =
+    lastPairingRequestAt > 0 ? lastPairingRequestAt + PAIRING_COOLDOWN_SEC * 1000 : 0;
+  const cooldownSeconds =
+    cooldownUntil > now ? Math.max(0, Math.ceil((cooldownUntil - now) / 1000)) : 0;
+
+  return {
+    remainingSeconds,
+    codeTotalSeconds: PAIRING_CODE_VALIDITY_SEC,
+    cooldownSeconds,
+    cooldownTotalSeconds: PAIRING_COOLDOWN_SEC,
+    pairingExpiresAt,
+    cooldownUntil,
+  };
+}
+
+function expireActivePairingIfNeeded(forceExpire = false) {
+  if (botState.status !== 'pairing') return;
+  const now = Date.now();
+  const expired =
+    forceExpire ||
+    !botState.pairingStartedAt ||
+    now - botState.pairingStartedAt >= PAIRING_CODE_VALIDITY_SEC * 1000;
+  if (!expired) return;
+
+  clearPairingExpiryTimer();
+  botState.status = 'disconnected';
+  botState.step = 'idle';
+  botState.stepMessage = 'পেয়ারিং কোডের মেয়াদ (০২:০০) শেষ হয়েছে। নতুন কোড জেনারেট করুন।';
+  botState.lastConnectionStatus = 'Pairing code expired — ready for new code';
+  botState.pairingCode = '';
+  botState.qrCodeDataUrl = '';
+  botState.pairingStartedAt = 0;
+
+  if (currentSock && !isVerifiedCreds(currentSock.authState?.creds)) {
+    destroyCurrentSocket();
+  }
+}
+
+function schedulePairingExpiryTimer() {
+  clearPairingExpiryTimer();
+  if (!botState.pairingStartedAt || botState.status !== 'pairing') return;
+  const msRemaining = Math.max(
+    100,
+    botState.pairingStartedAt + PAIRING_CODE_VALIDITY_SEC * 1000 - Date.now()
+  );
+  pairingExpiryTimer = setTimeout(() => {
+    pairingExpiryTimer = null;
+    expireActivePairingIfNeeded(true);
+  }, msRemaining);
+}
+
+function queueCredsSave(saveCreds: () => Promise<void>, socketToken: number): Promise<void> {
+  if (socketToken !== activeSocketToken) return Promise.resolve();
+  pendingCredsSavePromise = pendingCredsSavePromise
+    .catch(() => {})
+    .then(async () => {
+      if (socketToken === activeSocketToken) {
+        await saveCreds();
+      }
+    });
+  return pendingCredsSavePromise;
+}
+
 function isVerifiedCreds(creds: any): boolean {
   return Boolean(creds?.registered || (creds?.me?.id && creds?.account));
 }
@@ -868,25 +962,49 @@ function wipePrimarySessionsDir(reason: string) {
   }
 }
 
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('Operation timed out')), timeoutMs);
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
 async function resolveLatestWaVersion(): Promise<[number, number, number]> {
+  if (cachedWaVersion && Date.now() - cachedWaVersion.fetchedAt < WA_VERSION_CACHE_TTL_MS) {
+    return cachedWaVersion.version;
+  }
   try {
-    const waWeb = await fetchLatestWaWebVersion({});
+    const waWeb = await withTimeout(fetchLatestWaWebVersion({}), 3500);
     if (Array.isArray(waWeb?.version) && waWeb.version.length === 3) {
-      return waWeb.version as [number, number, number];
+      cachedWaVersion = { version: waWeb.version as [number, number, number], fetchedAt: Date.now() };
+      return cachedWaVersion.version;
     }
   } catch {}
   try {
-    const fallback = await fetchLatestBaileysVersion();
+    const fallback = await withTimeout(fetchLatestBaileysVersion(), 3500);
     if (Array.isArray(fallback?.version) && fallback.version.length === 3) {
-      return fallback.version as [number, number, number];
+      cachedWaVersion = { version: fallback.version as [number, number, number], fetchedAt: Date.now() };
+      return cachedWaVersion.version;
     }
   } catch {}
-  return [2, 3000, 1054933766];
+  return cachedWaVersion?.version || [2, 3000, 1054933766];
 }
 
 function formatPairingFailureMessage(statusCode?: number, errMsg?: string): string {
   if (statusCode === 401) {
     return 'পুরোনো অসম্পূর্ণ সেশন ছিল, অটো-রিসেট করা হয়েছে। এখন আবার "Generate Real Pairing Code" চাপুন।';
+  }
+  if (statusCode === 408) {
+    return 'WhatsApp সার্ভার সাড়া দেওয়ার সময়সীমা শেষ হয়েছে (408 Timeout)। নতুন কোড নিয়ে আবার চেষ্টা করুন।';
   }
   if (statusCode === 405) {
     return 'WhatsApp সার্ভার সংযোগ প্রত্যাখ্যান করেছে (405 Connection Failure)। সাধারণত ঘন ঘন কোড রিকোয়েস্ট, বর্তমান ক্লাউড সার্ভার IP-তে WhatsApp-এর সাময়িক ব্লক অথবা নম্বরটি রেস্ট্রিক্টেড হলে এটি হয় — QR কোড দিয়ে স্ক্যান করুন অথবা কিছুক্ষণ পর অন্য নম্বর/সার্ভার থেকে চেষ্টা করুন।';
@@ -944,6 +1062,7 @@ function setupSocketEvents(sock: WASocket, socketToken: number) {
     }
 
     const { connection, lastDisconnect, qr } = update;
+    const isNewLogin = Boolean((update as any)?.isNewLogin);
 
     if (qr) {
       try {
@@ -951,16 +1070,33 @@ function setupSocketEvents(sock: WASocket, socketToken: number) {
       } catch (e) {}
     }
 
+    if (isNewLogin) {
+      pairingVerifyPending = true;
+      clearPairingExpiryTimer();
+      botState.status = 'connecting';
+      botState.step = 'initializing';
+      botState.pairingCode = '';
+      botState.qrCodeDataUrl = '';
+      botState.pairingStartedAt = 0;
+      botState.lastError = null;
+      botState.stepMessage = 'কোড যাচাই সম্পন্ন! চূড়ান্ত WhatsApp সংযোগ স্থাপন হচ্ছে...';
+      botState.lastConnectionStatus = 'Pairing verified — completing final handshake...';
+    }
+
     if (connection === 'connecting') {
       if (botState.status !== 'pairing') {
         botState.status = 'connecting';
         botState.step = 'initializing';
-        botState.stepMessage = 'WhatsApp সার্ভারের সাথে সংযোগ তৈরি হচ্ছে...';
+        botState.stepMessage = pairingVerifyPending
+          ? 'কোড যাচাই সম্পন্ন! চূড়ান্ত WhatsApp সংযোগ স্থাপন হচ্ছে...'
+          : 'WhatsApp সার্ভারের সাথে সংযোগ তৈরি হচ্ছে...';
         botState.lastConnectionStatus = 'Connecting to WhatsApp...';
       }
     } else if (connection === 'open') {
       reconnectAttempts = 0;
+      pairingVerifyPending = false;
       clearReconnectTimer();
+      clearPairingExpiryTimer();
       botState.status = 'connected';
       botState.step = 'connected';
       botState.stepMessage = 'সফলভাবে WhatsApp এর সাথে কানেক্ট হয়েছে!';
@@ -1018,6 +1154,8 @@ function setupSocketEvents(sock: WASocket, socketToken: number) {
       const isRegistered = isVerifiedCreds(sock.authState?.creds) || hasRegisteredCredsOnDisk();
 
       if (manualDisconnect) {
+        pairingVerifyPending = false;
+        clearPairingExpiryTimer();
         botState.status = 'disconnected';
         botState.step = 'idle';
         botState.lastConnectionStatus = 'Disconnected by user';
@@ -1027,6 +1165,8 @@ function setupSocketEvents(sock: WASocket, socketToken: number) {
       if (isLoggedOut) {
         console.log('Logged out or unverified 401 on WhatsApp. Cleaning up session credentials...');
         clearReconnectTimer();
+        clearPairingExpiryTimer();
+        pairingVerifyPending = false;
         botState.status = 'disconnected';
         botState.step = 'idle';
         botState.stepMessage = pairingInFlightPromise
@@ -1054,6 +1194,8 @@ function setupSocketEvents(sock: WASocket, socketToken: number) {
       if (isBannedOrForbidden) {
         console.warn(`[Baileys Guard] WhatsApp returned status ${statusCode}: ${errMsg}. Stopping auto-reconnect to protect account.`);
         clearReconnectTimer();
+        clearPairingExpiryTimer();
+        pairingVerifyPending = false;
         if (!isRegistered) {
           wipePrimarySessionsDir(`unregistered failure ${statusCode || 'restricted'}`);
         }
@@ -1063,6 +1205,7 @@ function setupSocketEvents(sock: WASocket, socketToken: number) {
         botState.lastConnectionStatus = `Closed (${statusCode || 'Restricted'}): ${errMsg}`;
         botState.lastError = errMsg;
         botState.pairingCode = '';
+        botState.qrCodeDataUrl = '';
         botState.pairingStartedAt = 0;
         recordDisconnectEvent({
           account: 'primary',
@@ -1078,6 +1221,8 @@ function setupSocketEvents(sock: WASocket, socketToken: number) {
       if (isConnectionReplaced) {
         console.warn('[Baileys Guard] Connection replaced by another session (440). Pausing auto-reconnect to avoid conflict.');
         clearReconnectTimer();
+        clearPairingExpiryTimer();
+        pairingVerifyPending = false;
         botState.status = 'disconnected';
         botState.step = 'error';
         botState.stepMessage = 'অন্য আরেকটি ডিভাইস/সার্ভারে একই সেশন চালু হওয়ায় সংযোগ বিচ্ছিন্ন হয়েছে।';
@@ -1095,9 +1240,16 @@ function setupSocketEvents(sock: WASocket, socketToken: number) {
 
       // After user enters pairing code on phone, WhatsApp closes socket with 515 (restartRequired)
       if (isRestartRequired || isRegistered) {
+        if (isRestartRequired || botState.status === 'pairing') {
+          pairingVerifyPending = true;
+          clearPairingExpiryTimer();
+          botState.pairingCode = '';
+          botState.qrCodeDataUrl = '';
+          botState.pairingStartedAt = 0;
+        }
         botState.status = 'connecting';
         botState.step = 'initializing';
-        botState.stepMessage = isRestartRequired
+        botState.stepMessage = isRestartRequired || pairingVerifyPending
           ? 'পেয়ারিং ভেরিফাই সম্পন্ন! চূড়ান্ত WhatsApp সংযোগ স্থাপন হচ্ছে...'
           : 'নেটওয়ার্ক পুনরুদ্ধার হচ্ছে, পুনরায় সংযোগ চেষ্টা চলছে...';
         botState.lastConnectionStatus = isRestartRequired
@@ -1113,6 +1265,28 @@ function setupSocketEvents(sock: WASocket, socketToken: number) {
             autoReconnecting: true,
             phoneNumber: botState.phoneNumber,
           });
+        }
+
+        // During fresh post-pairing verification, never hang in "connecting..." for 34 minutes
+        if (pairingVerifyPending && reconnectAttempts >= 6) {
+          pairingVerifyPending = false;
+          clearReconnectTimer();
+          destroyCurrentSocket();
+          wipePrimarySessionsDir('fresh pairing verification timed out');
+          lastPairingRequestAt = 0;
+          botState.status = 'disconnected';
+          botState.step = 'error';
+          botState.stepMessage = 'কোড যাচাইয়ের পর চূড়ান্ত সংযোগ সম্পন্ন হয়নি। অনুগ্রহ করে আবার নতুন কোড নিন।';
+          botState.lastConnectionStatus = `Final login failed (${statusCode || 'Timeout'})`;
+          botState.lastError = botState.stepMessage;
+          recordDisconnectEvent({
+            account: 'primary',
+            statusCode: statusCode || 'VERIFY_TIMEOUT',
+            errMsg: `${errMsg} (fresh pairing verification failed after ${reconnectAttempts} retries)`,
+            autoReconnecting: false,
+            phoneNumber: botState.phoneNumber,
+          });
+          return;
         }
 
         if (reconnectAttempts >= 40) {
@@ -1137,12 +1311,14 @@ function setupSocketEvents(sock: WASocket, socketToken: number) {
         }
 
         const delayMs = isRestartRequired
-          ? 900
-          : reconnectAttempts < 8
-            ? Math.min(30000, 2500 * Math.pow(2, reconnectAttempts))
-            : 60000;
+          ? 350
+          : pairingVerifyPending
+            ? Math.min(6000, 1500 * (reconnectAttempts + 1))
+            : reconnectAttempts < 8
+              ? Math.min(30000, 2500 * Math.pow(2, reconnectAttempts))
+              : 60000;
         reconnectAttempts += 1;
-        if (isRegistered && !isRestartRequired && reconnectAttempts === 3) {
+        if (isRegistered && !isRestartRequired && !pairingVerifyPending && reconnectAttempts === 3) {
           reportServerProblem({
             category: 'wa_disconnect_drop',
             title: 'WhatsApp কানেকশন সাময়িক বিচ্ছিন্ন হয়েছিল',
@@ -1150,29 +1326,33 @@ function setupSocketEvents(sock: WASocket, socketToken: number) {
             suggestion: 'বট স্বয়ংক্রিয়ভাবে রিকানেক্ট হয়েছে/চেষ্টা করছে।',
           });
         }
-        console.log(`[Baileys Engine] Controlled reconnect scheduled in ${delayMs}ms (statusCode=${statusCode}, attempt=${reconnectAttempts})`);
+        console.log(`[Baileys Engine] Controlled reconnect scheduled in ${delayMs}ms (statusCode=${statusCode}, attempt=${reconnectAttempts}, verifyPending=${pairingVerifyPending})`);
         scheduleControlledReconnect(delayMs);
         return;
       }
 
-      // If pairing code is still fresh (< 120s), DO NOT erase the displayed code on transient drop
-      const elapsedSec = botState.pairingStartedAt > 0 ? (Date.now() - botState.pairingStartedAt) / 1000 : 999;
-      if (botState.status === 'pairing' && botState.pairingCode && elapsedSec < 120) {
-        botState.lastError = errMsg;
-        botState.lastConnectionStatus = 'Pairing code active — waiting for phone confirmation';
-        botState.stepMessage = 'কোডটি ফোনে এন্টার করুন (সেশন চলমান)...';
-        return;
+      // Pairing socket closed before 515 (e.g. 408 timeout / 428 drop): socket is dead, never leave stale code active
+      clearPairingExpiryTimer();
+      pairingVerifyPending = false;
+      const wasPairing = botState.status === 'pairing';
+      if (wasPairing && !isRegistered) {
+        wipePrimarySessionsDir(`unregistered pairing socket closed (${statusCode || 'closed'})`);
       }
-
       botState.status = 'disconnected';
-      botState.step = 'idle';
-      botState.stepMessage = 'সংযোগ বিচ্ছিন্ন হয়েছে। পুনরায় কোড জেনারেট করুন।';
+      botState.step = wasPairing ? 'error' : 'idle';
+      botState.pairingCode = '';
+      botState.qrCodeDataUrl = '';
+      botState.pairingStartedAt = 0;
+      botState.stepMessage = wasPairing
+        ? formatPairingFailureMessage(statusCode, errMsg)
+        : 'সংযোগ বিচ্ছিন্ন হয়েছে। পুনরায় কোড জেনারেট করুন।';
       botState.lastConnectionStatus = `Disconnected (${errMsg})`;
-      botState.lastError = errMsg;
+      botState.lastError = wasPairing ? botState.stepMessage : errMsg;
       recordDisconnectEvent({
         account: 'primary',
         statusCode,
         errMsg,
+        isPairing: wasPairing,
         autoReconnecting: false,
         phoneNumber: botState.phoneNumber,
       });
@@ -1415,10 +1595,26 @@ async function initializeExistingSession() {
   isRestoringSession = true;
 
   try {
+    // Ensure any pending creds.update write (such as right before 515 restartRequired) finishes flushing to disk
+    await pendingCredsSavePromise.catch(() => {});
+
     const { state, saveCreds } = await useMultiFileAuthState(SESSIONS_DIR);
     if (!isVerifiedCreds(state.creds)) {
       if (state.creds?.me?.id || fs.readdirSync(SESSIONS_DIR).length > 0) {
         wipePrimarySessionsDir('half-paired unregistered startup cleanup');
+      }
+      if (pairingVerifyPending || botState.status === 'connecting') {
+        pairingVerifyPending = false;
+        clearPairingExpiryTimer();
+        lastPairingRequestAt = 0;
+        botState.status = 'disconnected';
+        botState.step = 'error';
+        botState.stepMessage = 'WhatsApp সেশন সম্পন্ন হয়নি। অনুগ্রহ করে নতুন কোড নিয়ে আবার লিংক করুন।';
+        botState.lastConnectionStatus = 'Pairing incomplete — retry pairing';
+        botState.lastError = botState.stepMessage;
+        botState.pairingCode = '';
+        botState.qrCodeDataUrl = '';
+        botState.pairingStartedAt = 0;
       }
       return;
     }
@@ -1430,8 +1626,12 @@ async function initializeExistingSession() {
 
     botState.status = 'connecting';
     botState.step = 'initializing';
-    botState.stepMessage = 'সংরক্ষিত WhatsApp সেশন পুনঃসংযোগ হচ্ছে...';
-    botState.lastConnectionStatus = 'Restoring saved session...';
+    botState.stepMessage = pairingVerifyPending
+      ? 'পেয়ারিং ভেরিফাই সম্পন্ন! চূড়ান্ত WhatsApp সংযোগ স্থাপন হচ্ছে...'
+      : 'সংরক্ষিত WhatsApp সেশন পুনঃসংযোগ হচ্ছে...';
+    botState.lastConnectionStatus = pairingVerifyPending
+      ? 'Completing verified WhatsApp login...'
+      : 'Restoring saved session...';
 
     const sock = makeWASocket({
       version,
@@ -1448,7 +1648,7 @@ async function initializeExistingSession() {
       markOnlineOnConnect: false,
       generateHighQualityLinkPreview: false,
       emitOwnEvents: false,
-      connectTimeoutMs: 60000,
+      connectTimeoutMs: 45000,
       keepAliveIntervalMs: 30000,
       defaultQueryTimeoutMs: 60000,
       retryRequestDelayMs: 2500,
@@ -1457,15 +1657,20 @@ async function initializeExistingSession() {
     });
 
     currentSock = sock;
-    sock.ev.on('creds.update', async () => {
-      if (myToken === activeSocketToken) {
-        await saveCreds();
-      }
+    sock.ev.on('creds.update', () => {
+      void queueCredsSave(saveCreds, myToken);
     });
     setupSocketEvents(sock, myToken);
   } catch (err: any) {
     console.log('Existing session restore note:', err.message);
     botState.lastConnectionStatus = `Session restore paused: ${err.message}`;
+    if (pairingVerifyPending || botState.status === 'connecting') {
+      pairingVerifyPending = false;
+      botState.status = 'disconnected';
+      botState.step = 'error';
+      botState.stepMessage = `সংযোগ ত্রুটি: ${err.message || 'Restore failed'}`;
+      botState.lastError = err.message || 'Restore failed';
+    }
   } finally {
     isRestoringSession = false;
   }
@@ -1509,14 +1714,19 @@ async function startRealPairingFlow(cleanPhone: string): Promise<{ pairingCode: 
     return pairingInFlightPromise;
   }
 
-  // Server-side anti-ban guard: prevent spamming WhatsApp requestPairingCode within 30s
-  const msSinceLastReq = Date.now() - lastPairingRequestAt;
-  if (lastPairingRequestAt > 0 && msSinceLastReq < 30000) {
-    const waitSec = Math.ceil((30000 - msSinceLastReq) / 1000);
-    if (botState.pairingCode && botState.phoneNumber === cleanPhone) {
+  // Server-side 60s generator cooldown guard (except reusing an alive active code for same phone)
+  const timing = getPairingTimingFields();
+  if (timing.cooldownSeconds > 0) {
+    if (
+      botState.status === 'pairing' &&
+      botState.pairingCode &&
+      botState.phoneNumber === cleanPhone &&
+      isSocketAlive(currentSock) &&
+      timing.remainingSeconds > 0
+    ) {
       return { pairingCode: botState.pairingCode, qrCode: botState.qrCodeDataUrl };
     }
-    throw new Error(`WhatsApp নিরাপত্তা সীমার জন্য ${waitSec} সেকেন্ড অপেক্ষা করে আবার চেষ্টা করুন।`);
+    throw new Error(`নতুন কোড নেওয়ার আগে আরও ${timing.cooldownSeconds} সেকেন্ড অপেক্ষা করুন।`);
   }
 
   pairingInFlightPhone = cleanPhone;
@@ -1524,16 +1734,22 @@ async function startRealPairingFlow(cleanPhone: string): Promise<{ pairingCode: 
     try {
       manualDisconnect = false;
       reconnectAttempts = 0;
-      lastPairingRequestAt = Date.now();
+      pairingVerifyPending = false;
+      clearPairingExpiryTimer();
       console.log(`[Baileys Engine] Starting real pairing flow for phone: ${cleanPhone}...`);
 
-      // Always cleanly destroy any previous unauthenticated/old socket first (prevents multi-socket conflicts)
+      // Always cleanly destroy any previous unauthenticated/old socket first
       destroyCurrentSocket();
       const myToken = activeSocketToken;
 
-      // Always start pairing from clean unregistered keys so half-paired creds.me never triggers login 401/405
+      // Wait for any stale creds write before cleaning directory
+      await pendingCredsSavePromise.catch(() => {});
+
       botState.groups = [];
       botState.user = null;
+      botState.pairingCode = '';
+      botState.qrCodeDataUrl = '';
+      botState.pairingStartedAt = 0;
       wipePrimarySessionsDir('fresh pairing request');
 
       const { state, saveCreds } = await useMultiFileAuthState(SESSIONS_DIR);
@@ -1563,7 +1779,7 @@ async function startRealPairingFlow(cleanPhone: string): Promise<{ pairingCode: 
         markOnlineOnConnect: false,
         generateHighQualityLinkPreview: false,
         emitOwnEvents: false,
-        connectTimeoutMs: 60000,
+        connectTimeoutMs: 45000,
         keepAliveIntervalMs: 30000,
         defaultQueryTimeoutMs: 60000,
         retryRequestDelayMs: 2500,
@@ -1572,10 +1788,8 @@ async function startRealPairingFlow(cleanPhone: string): Promise<{ pairingCode: 
       });
 
       currentSock = sock;
-      sock.ev.on('creds.update', async () => {
-        if (myToken === activeSocketToken) {
-          await saveCreds();
-        }
+      sock.ev.on('creds.update', () => {
+        void queueCredsSave(saveCreds, myToken);
       });
       setupSocketEvents(sock, myToken);
 
@@ -1587,11 +1801,18 @@ async function startRealPairingFlow(cleanPhone: string): Promise<{ pairingCode: 
           if (!resolved) {
             resolved = true;
             sock.ev.off('connection.update', onUpdate);
+            destroyCurrentSocket();
+            wipePrimarySessionsDir('handshake timeout cleanup');
+            botState.status = 'disconnected';
             botState.step = 'error';
+            botState.pairingCode = '';
+            botState.qrCodeDataUrl = '';
+            botState.pairingStartedAt = 0;
             botState.stepMessage = 'WhatsApp সার্ভার রেসপন্স টাইমআউট হয়েছে। পুনরায় চেষ্টা করুন।';
             botState.lastConnectionStatus = 'Handshake timeout';
+            botState.lastError = botState.stepMessage;
             console.error(`[Baileys Engine] Timeout generating pairing code for ${cleanPhone}`);
-            reject(new Error('WhatsApp server handshake timeout. Please check number and try again.'));
+            reject(new Error('WhatsApp সার্ভার রেসপন্স টাইমআউট হয়েছে। দয়া করে আবার চেষ্টা করুন।'));
           }
         }, 35000);
 
@@ -1604,14 +1825,13 @@ async function startRealPairingFlow(cleanPhone: string): Promise<{ pairingCode: 
             sock.ev.off('connection.update', onUpdate);
 
             try {
-              // Small human-like pause after Noise handshake before requesting pairing code
-              await new Promise((r) => setTimeout(r, 600));
+              await new Promise((r) => setTimeout(r, 450));
               if (myToken !== activeSocketToken || sock !== currentSock) {
                 return reject(new Error('Socket superseded before pairing request'));
               }
 
               console.log(`[Baileys Engine] Noise handshake successful. Requesting pairing code for ${cleanPhone}...`);
-              const rawCode = await sock.requestPairingCode(cleanPhone);
+              const rawCode = await withTimeout(sock.requestPairingCode(cleanPhone), 15000);
               console.log(`[Baileys Engine] SUCCESS! Real WhatsApp pairing code generated: ${rawCode}`);
 
               const formattedCode =
@@ -1621,57 +1841,71 @@ async function startRealPairingFlow(cleanPhone: string): Promise<{ pairingCode: 
 
               const qrUrl = await QRCode.toDataURL(update.qr, { margin: 2, scale: 5 }).catch(() => '');
 
+              const now = Date.now();
+              lastPairingRequestAt = now;
               botState.status = 'pairing';
               botState.step = 'waiting_for_phone';
-              botState.stepMessage = 'রিয়েল কোড প্রস্তুত! আপনার ফোনের WhatsApp থেকে কোডটি এন্টার করুন।';
+              botState.stepMessage = 'রিয়েল কোড প্রস্তুত! ০২:০০ মিনিটের মধ্যে ফোনের WhatsApp থেকে কোডটি এন্টার করুন।';
               botState.lastConnectionStatus = 'Pairing code active — waiting for confirmation';
               botState.pairingCode = formattedCode;
               botState.qrCodeDataUrl = qrUrl;
-              botState.pairingStartedAt = Date.now();
+              botState.pairingStartedAt = now;
               botState.lastError = null;
+              schedulePairingExpiryTimer();
 
               resolve({ pairingCode: formattedCode, qrCode: qrUrl });
             } catch (err: any) {
               console.error('[Baileys Engine] requestPairingCode failed:', err.message);
-              botState.step = 'error';
-              botState.stepMessage = `কোড জেনারেট ত্রুটি: ${err.message || 'WhatsApp error'}`;
-              botState.lastConnectionStatus = `Error: ${err.message || 'Pairing failed'}`;
-              reject(err);
-            }
-          } else if (update.connection === 'close') {
-            const err = update.lastDisconnect?.error as any;
-            if (err && !resolved) {
-              resolved = true;
-              clearTimeout(timer);
-              sock.ev.off('connection.update', onUpdate);
-              const statusCode = err?.output?.statusCode;
-              const reason = err?.data?.reason || statusCode;
-              const friendly = formatPairingFailureMessage(statusCode, err?.message);
-              console.error('[Baileys Engine] Connection closed during pairing:', {
-                statusCode,
-                reason,
-                message: err?.message || 'Closed',
-                data: err?.data,
-              });
-              wipePrimarySessionsDir(`pairing close (${statusCode || 'unknown'})`);
-              if (statusCode !== 403 && statusCode !== 429) {
-                lastPairingRequestAt = 0;
+              const errStatus = (err as any)?.output?.statusCode;
+              if (errStatus === 403 || errStatus === 429) {
+                lastPairingRequestAt = Date.now();
               }
+              destroyCurrentSocket();
+              wipePrimarySessionsDir('requestPairingCode failed');
               botState.status = 'disconnected';
               botState.step = 'error';
-              botState.stepMessage = friendly;
-              botState.lastConnectionStatus = `Closed (${statusCode || 'Err'}): ${err?.message || 'Connection Failure'}`;
-              botState.lastError = friendly;
-              recordDisconnectEvent({
-                account: 'primary',
-                statusCode,
-                errMsg: err?.message || 'Pairing Connection Failure',
-                isPairing: true,
-                autoReconnecting: false,
-                phoneNumber: cleanPhone,
-              });
-              reject(new Error(friendly));
+              botState.pairingCode = '';
+              botState.qrCodeDataUrl = '';
+              botState.pairingStartedAt = 0;
+              botState.stepMessage = `কোড জেনারেট ত্রুটি: ${err.message || 'WhatsApp error'}`;
+              botState.lastConnectionStatus = `Error: ${err.message || 'Pairing failed'}`;
+              botState.lastError = err.message || 'Pairing failed';
+              reject(err);
             }
+          } else if (update.connection === 'close' && !resolved) {
+            resolved = true;
+            clearTimeout(timer);
+            sock.ev.off('connection.update', onUpdate);
+            const err = update.lastDisconnect?.error as any;
+            const statusCode = err?.output?.statusCode;
+            const friendly = formatPairingFailureMessage(statusCode, err?.message);
+            console.error('[Baileys Engine] Connection closed during pairing:', {
+              statusCode,
+              message: err?.message || 'Closed',
+              data: err?.data,
+            });
+            destroyCurrentSocket();
+            wipePrimarySessionsDir(`pairing close (${statusCode || 'unknown'})`);
+            if (statusCode === 403 || statusCode === 429) {
+              lastPairingRequestAt = Date.now();
+            }
+            botState.status = 'disconnected';
+            botState.step = 'error';
+            botState.pairingCode = '';
+            botState.qrCodeDataUrl = '';
+            botState.pairingStartedAt = 0;
+            botState.stepMessage = friendly;
+            botState.lastConnectionStatus = `Closed (${statusCode || 'Err'}): ${err?.message || 'Connection Failure'}`;
+            botState.lastError = friendly;
+            recordDisconnectEvent({
+              account: 'primary',
+              statusCode,
+              errMsg: err?.message || 'Pairing Connection Failure',
+              isPairing: true,
+              autoReconnecting: false,
+              phoneNumber: cleanPhone,
+            });
+            reject(new Error(friendly));
           }
         };
 
@@ -1691,6 +1925,7 @@ async function startRealPairingFlow(cleanPhone: string): Promise<{ pairingCode: 
 // 1. WhatsApp 8-digit Pairing Code Endpoint
 app.post('/api/whatsapp/pair', async (req: Request, res: Response) => {
   try {
+    expireActivePairingIfNeeded();
     const { phoneNumber, forceNew } = req.body;
     console.log('[API /api/whatsapp/pair] Received request for phone:', phoneNumber);
 
@@ -1712,14 +1947,16 @@ app.post('/api/whatsapp/pair', async (req: Request, res: Response) => {
       });
     }
 
-    // Prevent duplicate requests within 120 seconds if active pairing code already exists for same number
-    const elapsedSec = botState.pairingStartedAt > 0 ? (Date.now() - botState.pairingStartedAt) / 1000 : 999;
+    const timingBefore = getPairingTimingFields();
+
+    // Reuse active code ONLY when underlying socket is genuinely alive and code has not expired
     if (
+      !forceNew &&
       botState.status === 'pairing' &&
       botState.phoneNumber === cleanPhone &&
       botState.pairingCode &&
-      elapsedSec < 120 &&
-      (!forceNew || elapsedSec < 30)
+      isSocketAlive(currentSock) &&
+      timingBefore.remainingSeconds > 0
     ) {
       console.log(`[API /api/whatsapp/pair] Returning existing active pairing code for ${cleanPhone}`);
       return res.json({
@@ -1728,6 +1965,7 @@ app.post('/api/whatsapp/pair', async (req: Request, res: Response) => {
         pairingCode: botState.pairingCode,
         qrCode: botState.qrCodeDataUrl,
         alreadyPairing: true,
+        ...timingBefore,
         instructions: [
           '১. আপনার ফোনের WhatsApp অ্যাপ ওপেন করুন',
           '২. উপরে ৩ ডট মেনু > Linked Devices এ যান',
@@ -1738,13 +1976,25 @@ app.post('/api/whatsapp/pair', async (req: Request, res: Response) => {
       });
     }
 
+    // Enforce 60s wait window between fresh code generations
+    if (timingBefore.cooldownSeconds > 0) {
+      return res.status(429).json({
+        success: false,
+        cooldownActive: true,
+        ...timingBefore,
+        error: `নতুন কোড জেনারেট করার আগে আরও ${timingBefore.cooldownSeconds} সেকেন্ড অপেক্ষা করুন (প্রতি ${PAIRING_COOLDOWN_SEC} সেকেন্ডে একবার কোড নেওয়া যাবে)।`,
+      });
+    }
+
     const result = await startRealPairingFlow(cleanPhone);
+    const timingAfter = getPairingTimingFields();
 
     return res.json({
       success: true,
       phoneNumber: cleanPhone,
       pairingCode: result.pairingCode,
       qrCode: result.qrCode,
+      ...timingAfter,
       instructions: [
         '১. আপনার ফোনের WhatsApp অ্যাপ ওপেন করুন',
         '২. উপরে ৩ ডট মেনু > Linked Devices এ যান',
@@ -1755,8 +2005,12 @@ app.post('/api/whatsapp/pair', async (req: Request, res: Response) => {
     });
   } catch (err: any) {
     console.error('[API /api/whatsapp/pair] Error:', err.message || err);
-    return res.status(500).json({
+    const timingErr = getPairingTimingFields();
+    const httpCode = timingErr.cooldownSeconds > 0 ? 429 : 500;
+    return res.status(httpCode).json({
       success: false,
+      cooldownActive: timingErr.cooldownSeconds > 0,
+      ...timingErr,
       error: err.message || 'Failed to generate genuine WhatsApp pairing code from server',
     });
   }
@@ -1768,8 +2022,8 @@ app.get('/health', (_req: Request, res: Response) => {
 });
 
 app.get('/api/whatsapp/status', (req: Request, res: Response) => {
-  const elapsed = botState.pairingStartedAt > 0 ? Math.floor((Date.now() - botState.pairingStartedAt) / 1000) : 0;
-  const remainingSeconds = botState.pairingStartedAt > 0 ? Math.max(0, 120 - elapsed) : 0;
+  expireActivePairingIfNeeded();
+  const timing = getPairingTimingFields();
 
   res.json({
     status: botState.status,
@@ -1780,7 +2034,7 @@ app.get('/api/whatsapp/status', (req: Request, res: Response) => {
     phoneNumber: botState.phoneNumber,
     pairingCode: botState.pairingCode,
     qrCode: botState.qrCodeDataUrl,
-    remainingSeconds,
+    ...timing,
     user: botState.user,
     lastError: botState.lastError,
     reconnectAttempts,
@@ -1790,6 +2044,8 @@ app.get('/api/whatsapp/status', (req: Request, res: Response) => {
 
 // 3. Dashboard Status Endpoint
 app.get('/api/dashboard', (req: Request, res: Response) => {
+  expireActivePairingIfNeeded();
+  const timing = getPairingTimingFields();
   const modStats = getModerationStats();
   const modSettings = getModerationSettings();
 
@@ -1800,6 +2056,7 @@ app.get('/api/dashboard', (req: Request, res: Response) => {
       pairing: botState.status === 'pairing',
       phoneNumber: botState.phoneNumber,
       pairingCode: botState.pairingCode,
+      ...timing,
       user: botState.user,
       lastError: botState.lastError,
       step: botState.step,
@@ -2183,7 +2440,9 @@ app.post('/api/groups/leave', async (req: Request, res: Response) => {
 app.post('/api/whatsapp/disconnect', async (req: Request, res: Response) => {
   try {
     manualDisconnect = true;
+    pairingVerifyPending = false;
     clearReconnectTimer();
+    clearPairingExpiryTimer();
     reconnectAttempts = 0;
     lastPairingRequestAt = 0;
     if (currentSock) {
@@ -2659,7 +2918,12 @@ app.post('/api/companion/pair', async (req: Request, res: Response) => {
       status: getCompanionStatus(),
     });
   } catch (err: any) {
-    res.status(400).json({ success: false, error: err?.message || 'Pairing failed' });
+    const st = getCompanionStatus();
+    res.status(st.cooldownSeconds > 0 ? 429 : 400).json({
+      success: false,
+      status: st,
+      error: err?.message || 'Pairing failed',
+    });
   }
 });
 

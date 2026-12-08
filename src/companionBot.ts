@@ -75,15 +75,23 @@ const companionState: CompanionBotState = {
   lastError: null,
 };
 
+const COMPANION_CODE_VALIDITY_SEC = 120;
+const COMPANION_COOLDOWN_SEC = 60;
+const WA_VERSION_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+
 let companionSock: WASocket | null = null;
 let activeCompanionToken = 0;
 let companionReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+let companionExpiryTimer: ReturnType<typeof setTimeout> | null = null;
 let isRestoringCompanion = false;
+let companionVerifyPending = false;
 let pairingInFlight: Promise<{ pairingCode: string; qrCode: string }> | null = null;
 let pairingInFlightPhone = '';
 let manualDisconnect = false;
 let reconnectAttempts = 0;
 let lastPairingRequestAt = 0;
+let pendingCompanionCredsSave: Promise<void> = Promise.resolve();
+let cachedCompanionWaVersion: { version: [number, number, number]; fetchedAt: number } | null = null;
 let primaryJidGetter: () => string | undefined = () => undefined;
 
 const logger = pino({ level: 'silent' });
@@ -110,6 +118,108 @@ function clearCompanionReconnectTimer() {
   }
 }
 
+function clearCompanionExpiryTimer() {
+  if (companionExpiryTimer) {
+    clearTimeout(companionExpiryTimer);
+    companionExpiryTimer = null;
+  }
+}
+
+function isCompanionSocketAlive(sock: WASocket | null): boolean {
+  if (!sock) return false;
+  const ws = (sock as any).ws;
+  if (!ws) return false;
+  return Boolean(ws.isOpen || ws.isConnecting);
+}
+
+function getCompanionTimingFields() {
+  const now = Date.now();
+  const pairingExpiresAt =
+    companionState.status === 'pairing' && companionState.pairingStartedAt > 0
+      ? companionState.pairingStartedAt + COMPANION_CODE_VALIDITY_SEC * 1000
+      : 0;
+  const remainingSeconds =
+    pairingExpiresAt > now ? Math.max(0, Math.ceil((pairingExpiresAt - now) / 1000)) : 0;
+
+  const cooldownUntil =
+    lastPairingRequestAt > 0 ? lastPairingRequestAt + COMPANION_COOLDOWN_SEC * 1000 : 0;
+  const cooldownSeconds =
+    cooldownUntil > now ? Math.max(0, Math.ceil((cooldownUntil - now) / 1000)) : 0;
+
+  return {
+    remainingSeconds,
+    codeTotalSeconds: COMPANION_CODE_VALIDITY_SEC,
+    cooldownSeconds,
+    cooldownTotalSeconds: COMPANION_COOLDOWN_SEC,
+    pairingExpiresAt,
+    cooldownUntil,
+  };
+}
+
+function expireCompanionPairingIfNeeded(forceExpire = false) {
+  if (companionState.status !== 'pairing') return;
+  const now = Date.now();
+  const expired =
+    forceExpire ||
+    !companionState.pairingStartedAt ||
+    now - companionState.pairingStartedAt >= COMPANION_CODE_VALIDITY_SEC * 1000;
+  if (!expired) return;
+
+  clearCompanionExpiryTimer();
+  companionState.status = 'disconnected';
+  companionState.step = 'idle';
+  companionState.stepMessage = '২য় অ্যাকাউন্টের কোডের মেয়াদ (০২:০০) শেষ হয়েছে। নতুন কোড নিন।';
+  companionState.lastConnectionStatus = 'Companion code expired';
+  companionState.pairingCode = '';
+  companionState.qrCodeDataUrl = '';
+  companionState.pairingStartedAt = 0;
+
+  if (companionSock && !isVerifiedCompanionCreds(companionSock.authState?.creds)) {
+    destroyCompanionSocket();
+  }
+}
+
+function scheduleCompanionExpiryTimer() {
+  clearCompanionExpiryTimer();
+  if (!companionState.pairingStartedAt || companionState.status !== 'pairing') return;
+  const ms = Math.max(
+    100,
+    companionState.pairingStartedAt + COMPANION_CODE_VALIDITY_SEC * 1000 - Date.now()
+  );
+  companionExpiryTimer = setTimeout(() => {
+    companionExpiryTimer = null;
+    expireCompanionPairingIfNeeded(true);
+  }, ms);
+}
+
+function queueCompanionCredsSave(saveCreds: () => Promise<void>, socketToken: number): Promise<void> {
+  if (socketToken !== activeCompanionToken) return Promise.resolve();
+  pendingCompanionCredsSave = pendingCompanionCredsSave
+    .catch(() => {})
+    .then(async () => {
+      if (socketToken === activeCompanionToken) {
+        await saveCreds();
+      }
+    });
+  return pendingCompanionCredsSave;
+}
+
+function withCompanionTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('Operation timed out')), timeoutMs);
+    promise.then(
+      (v) => {
+        clearTimeout(timer);
+        resolve(v);
+      },
+      (e) => {
+        clearTimeout(timer);
+        reject(e);
+      }
+    );
+  });
+}
+
 function isVerifiedCompanionCreds(creds: any): boolean {
   return Boolean(creds?.registered || (creds?.me?.id && creds?.account));
 }
@@ -133,19 +243,24 @@ function wipeCompanionSessionsDir() {
 }
 
 async function resolveCompanionWaVersion(): Promise<[number, number, number]> {
+  if (cachedCompanionWaVersion && Date.now() - cachedCompanionWaVersion.fetchedAt < WA_VERSION_CACHE_TTL_MS) {
+    return cachedCompanionWaVersion.version;
+  }
   try {
-    const waWeb = await fetchLatestWaWebVersion({});
+    const waWeb = await withCompanionTimeout(fetchLatestWaWebVersion({}), 3500);
     if (Array.isArray(waWeb?.version) && waWeb.version.length === 3) {
-      return waWeb.version as [number, number, number];
+      cachedCompanionWaVersion = { version: waWeb.version as [number, number, number], fetchedAt: Date.now() };
+      return cachedCompanionWaVersion.version;
     }
   } catch {}
   try {
-    const fallback = await fetchLatestBaileysVersion();
+    const fallback = await withCompanionTimeout(fetchLatestBaileysVersion(), 3500);
     if (Array.isArray(fallback?.version) && fallback.version.length === 3) {
-      return fallback.version as [number, number, number];
+      cachedCompanionWaVersion = { version: fallback.version as [number, number, number], fetchedAt: Date.now() };
+      return cachedCompanionWaVersion.version;
     }
   } catch {}
-  return [2, 3000, 1054933766];
+  return cachedCompanionWaVersion?.version || [2, 3000, 1054933766];
 }
 
 function destroyCompanionSocket() {
@@ -550,22 +665,40 @@ function setupCompanionSocketEvents(sock: WASocket, socketToken: number) {
     if (socketToken !== activeCompanionToken || sock !== companionSock) return;
 
     const { connection, lastDisconnect, qr } = update;
+    const isNewLogin = Boolean((update as any)?.isNewLogin);
     if (qr) {
       try {
         companionState.qrCodeDataUrl = await QRCode.toDataURL(qr, { margin: 2, scale: 5 });
       } catch {}
     }
 
+    if (isNewLogin) {
+      companionVerifyPending = true;
+      clearCompanionExpiryTimer();
+      companionState.status = 'connecting';
+      companionState.step = 'initializing';
+      companionState.pairingCode = '';
+      companionState.qrCodeDataUrl = '';
+      companionState.pairingStartedAt = 0;
+      companionState.lastError = null;
+      companionState.stepMessage = '২য় অ্যাকাউন্ট কোড যাচাই সম্পন্ন! চূড়ান্ত সংযোগ হচ্ছে...';
+      companionState.lastConnectionStatus = 'Companion pairing verified — finishing login...';
+    }
+
     if (connection === 'connecting') {
       if (companionState.status !== 'pairing') {
         companionState.status = 'connecting';
         companionState.step = 'initializing';
-        companionState.stepMessage = 'দ্বিতীয় WhatsApp অ্যাকাউন্ট সার্ভারের সাথে সংযোগ হচ্ছে...';
+        companionState.stepMessage = companionVerifyPending
+          ? 'কোড যাচাই সম্পন্ন! দ্বিতীয় অ্যাকাউন্ট কানেক্ট হচ্ছে...'
+          : 'দ্বিতীয় WhatsApp অ্যাকাউন্ট সার্ভারের সাথে সংযোগ হচ্ছে...';
         companionState.lastConnectionStatus = 'Connecting companion account...';
       }
     } else if (connection === 'open') {
       reconnectAttempts = 0;
+      companionVerifyPending = false;
       clearCompanionReconnectTimer();
+      clearCompanionExpiryTimer();
       companionState.status = 'connected';
       companionState.step = 'connected';
       companionState.stepMessage = 'দ্বিতীয় Female AI অ্যাকাউন্ট সফলভাবে কানেক্ট হয়েছে!';
@@ -594,6 +727,8 @@ function setupCompanionSocketEvents(sock: WASocket, socketToken: number) {
       const isRegistered = isVerifiedCompanionCreds(sock.authState?.creds) || hasRegisteredCompanionCreds();
 
       if (manualDisconnect) {
+        companionVerifyPending = false;
+        clearCompanionExpiryTimer();
         companionState.status = 'disconnected';
         companionState.step = 'idle';
         companionState.lastConnectionStatus = 'Disconnected by admin';
@@ -602,6 +737,8 @@ function setupCompanionSocketEvents(sock: WASocket, socketToken: number) {
 
       if (isLoggedOut) {
         clearCompanionReconnectTimer();
+        clearCompanionExpiryTimer();
+        companionVerifyPending = false;
         companionState.status = 'disconnected';
         companionState.step = 'idle';
         companionState.stepMessage = 'দ্বিতীয় অ্যাকাউন্ট লগআউট বা অসম্পূর্ণ সেশন ছিল। পুনরায় কানেক্ট করুন।';
@@ -624,6 +761,8 @@ function setupCompanionSocketEvents(sock: WASocket, socketToken: number) {
 
       if (isBanned) {
         clearCompanionReconnectTimer();
+        clearCompanionExpiryTimer();
+        companionVerifyPending = false;
         if (!isRegistered) wipeCompanionSessionsDir();
         companionState.status = 'disconnected';
         companionState.step = 'error';
@@ -634,6 +773,7 @@ function setupCompanionSocketEvents(sock: WASocket, socketToken: number) {
         companionState.lastConnectionStatus = `Closed (${statusCode || 'Restricted'}): ${errMsg}`;
         companionState.lastError = errMsg;
         companionState.pairingCode = '';
+        companionState.qrCodeDataUrl = '';
         companionState.pairingStartedAt = 0;
         recordDisconnectEvent({
           account: 'companion',
@@ -647,6 +787,8 @@ function setupCompanionSocketEvents(sock: WASocket, socketToken: number) {
 
       if (isReplaced) {
         clearCompanionReconnectTimer();
+        clearCompanionExpiryTimer();
+        companionVerifyPending = false;
         companionState.status = 'disconnected';
         companionState.step = 'error';
         companionState.stepMessage = 'অন্য জায়গায় একই সেশন চালু হওয়ায় সংযোগ বিচ্ছিন্ন হয়েছে।';
@@ -663,9 +805,16 @@ function setupCompanionSocketEvents(sock: WASocket, socketToken: number) {
       }
 
       if (isRestartRequired || isRegistered) {
+        if (isRestartRequired || companionState.status === 'pairing') {
+          companionVerifyPending = true;
+          clearCompanionExpiryTimer();
+          companionState.pairingCode = '';
+          companionState.qrCodeDataUrl = '';
+          companionState.pairingStartedAt = 0;
+        }
         companionState.status = 'connecting';
         companionState.step = 'initializing';
-        companionState.stepMessage = isRestartRequired
+        companionState.stepMessage = isRestartRequired || companionVerifyPending
           ? 'পেয়ারিং ভেরিফাই সম্পন্ন! দ্বিতীয় অ্যাকাউন্ট কানেক্ট হচ্ছে...'
           : 'পুনঃসংযোগ চেষ্টা চলছে...';
         companionState.lastConnectionStatus = isRestartRequired
@@ -683,6 +832,27 @@ function setupCompanionSocketEvents(sock: WASocket, socketToken: number) {
           });
         }
 
+        if (companionVerifyPending && reconnectAttempts >= 6) {
+          companionVerifyPending = false;
+          clearCompanionReconnectTimer();
+          destroyCompanionSocket();
+          wipeCompanionSessionsDir();
+          lastPairingRequestAt = 0;
+          companionState.status = 'disconnected';
+          companionState.step = 'error';
+          companionState.stepMessage = '২য় অ্যাকাউন্ট চূড়ান্ত সংযোগ সম্পন্ন হয়নি। নতুন কোড নিয়ে আবার চেষ্টা করুন।';
+          companionState.lastConnectionStatus = `Final login failed (${statusCode || 'Timeout'})`;
+          companionState.lastError = companionState.stepMessage;
+          recordDisconnectEvent({
+            account: 'companion',
+            statusCode: statusCode || 'VERIFY_TIMEOUT',
+            errMsg: `${errMsg} (companion pairing verify failed after ${reconnectAttempts} retries)`,
+            autoReconnecting: false,
+            phoneNumber: companionState.phoneNumber,
+          });
+          return;
+        }
+
         if (reconnectAttempts >= 35) {
           companionState.status = 'disconnected';
           companionState.step = 'error';
@@ -696,31 +866,37 @@ function setupCompanionSocketEvents(sock: WASocket, socketToken: number) {
           });
           return;
         }
-        const delayMs = isRestartRequired ? 900 : Math.min(30000, 2500 * Math.pow(2, Math.min(4, reconnectAttempts)));
+        const delayMs = isRestartRequired
+          ? 350
+          : companionVerifyPending
+            ? Math.min(6000, 1500 * (reconnectAttempts + 1))
+            : Math.min(30000, 2500 * Math.pow(2, Math.min(4, reconnectAttempts)));
         reconnectAttempts += 1;
         scheduleCompanionReconnect(delayMs);
         return;
       }
 
-      const elapsedSec =
-        companionState.pairingStartedAt > 0 ? (Date.now() - companionState.pairingStartedAt) / 1000 : 999;
-      if (companionState.status === 'pairing' && companionState.pairingCode && elapsedSec < 120 && statusCode !== 408 && statusCode !== 401) {
-        companionState.lastError = errMsg;
-        return;
+      clearCompanionExpiryTimer();
+      companionVerifyPending = false;
+      const wasPairing = companionState.status === 'pairing';
+      if (wasPairing && !isRegistered) {
+        wipeCompanionSessionsDir();
       }
-
       companionState.status = 'disconnected';
-      companionState.step = 'idle';
+      companionState.step = wasPairing ? 'error' : 'idle';
       companionState.pairingCode = '';
       companionState.qrCodeDataUrl = '';
       companionState.pairingStartedAt = 0;
-      companionState.stepMessage = 'সংযোগ বিচ্ছিন্ন হয়েছে। পুনরায় নতুন কোড নিন।';
+      companionState.stepMessage = wasPairing
+        ? 'পেয়ারিং সংযোগ বিচ্ছিন্ন হয়েছে। নতুন কোড নিয়ে আবার চেষ্টা করুন।'
+        : 'সংযোগ বিচ্ছিন্ন হয়েছে। পুনরায় নতুন কোড নিন।';
       companionState.lastConnectionStatus = `Disconnected (${errMsg})`;
-      companionState.lastError = errMsg;
+      companionState.lastError = wasPairing ? companionState.stepMessage : errMsg;
       recordDisconnectEvent({
         account: 'companion',
         statusCode,
         errMsg,
+        isPairing: wasPairing,
         autoReconnecting: false,
         phoneNumber: companionState.phoneNumber,
       });
@@ -742,10 +918,25 @@ async function restoreCompanionSession() {
   if (isRestoringCompanion || manualDisconnect || pairingInFlight) return;
   isRestoringCompanion = true;
   try {
+    await pendingCompanionCredsSave.catch(() => {});
+
     const { state, saveCreds } = await useMultiFileAuthState(COMPANION_SESSIONS_DIR);
     if (!isVerifiedCompanionCreds(state.creds)) {
       if (state.creds?.me?.id || fs.readdirSync(COMPANION_SESSIONS_DIR).length > 0) {
         wipeCompanionSessionsDir();
+      }
+      if (companionVerifyPending || companionState.status === 'connecting') {
+        companionVerifyPending = false;
+        clearCompanionExpiryTimer();
+        lastPairingRequestAt = 0;
+        companionState.status = 'disconnected';
+        companionState.step = 'error';
+        companionState.stepMessage = '২য় অ্যাকাউন্ট সেশন সম্পন্ন হয়নি। পুনরায় কোড নিয়ে লিংক করুন।';
+        companionState.lastConnectionStatus = 'Companion pairing incomplete';
+        companionState.lastError = companionState.stepMessage;
+        companionState.pairingCode = '';
+        companionState.qrCodeDataUrl = '';
+        companionState.pairingStartedAt = 0;
       }
       return;
     }
@@ -756,8 +947,12 @@ async function restoreCompanionSession() {
 
     companionState.status = 'connecting';
     companionState.step = 'initializing';
-    companionState.stepMessage = 'সংরক্ষিত দ্বিতীয় অ্যাকাউন্ট সেশন চালু হচ্ছে...';
-    companionState.lastConnectionStatus = 'Restoring 2nd account session...';
+    companionState.stepMessage = companionVerifyPending
+      ? 'পেয়ারিং ভেরিফাই সম্পন্ন! দ্বিতীয় অ্যাকাউন্ট কানেক্ট হচ্ছে...'
+      : 'সংরক্ষিত দ্বিতীয় অ্যাকাউন্ট সেশন চালু হচ্ছে...';
+    companionState.lastConnectionStatus = companionVerifyPending
+      ? 'Completing verified 2nd account login...'
+      : 'Restoring 2nd account session...';
 
     const sock = makeWASocket({
       version,
@@ -774,7 +969,7 @@ async function restoreCompanionSession() {
       markOnlineOnConnect: false,
       generateHighQualityLinkPreview: false,
       emitOwnEvents: false,
-      connectTimeoutMs: 60000,
+      connectTimeoutMs: 45000,
       keepAliveIntervalMs: 30000,
       defaultQueryTimeoutMs: 60000,
       retryRequestDelayMs: 2500,
@@ -782,12 +977,18 @@ async function restoreCompanionSession() {
     });
 
     companionSock = sock;
-    sock.ev.on('creds.update', async () => {
-      if (myToken === activeCompanionToken) await saveCreds();
+    sock.ev.on('creds.update', () => {
+      void queueCompanionCredsSave(saveCreds, myToken);
     });
     setupCompanionSocketEvents(sock, myToken);
   } catch (err: any) {
     companionState.lastConnectionStatus = `Companion restore note: ${err?.message || err}`;
+    if (companionVerifyPending || companionState.status === 'connecting') {
+      companionVerifyPending = false;
+      companionState.status = 'disconnected';
+      companionState.step = 'error';
+      companionState.lastError = err?.message || 'Restore failed';
+    }
   } finally {
     isRestoringCompanion = false;
   }
@@ -820,9 +1021,8 @@ export async function refreshCompanionGroups() {
 }
 
 export function getCompanionStatus() {
-  const elapsed =
-    companionState.pairingStartedAt > 0 ? Math.floor((Date.now() - companionState.pairingStartedAt) / 1000) : 0;
-  const remainingSeconds = companionState.pairingStartedAt > 0 ? Math.max(0, 120 - elapsed) : 0;
+  expireCompanionPairingIfNeeded();
+  const timing = getCompanionTimingFields();
   return {
     status: companionState.status,
     step: companionState.step,
@@ -832,7 +1032,7 @@ export function getCompanionStatus() {
     phoneNumber: companionState.phoneNumber,
     pairingCode: companionState.pairingCode,
     qrCode: companionState.qrCodeDataUrl,
-    remainingSeconds,
+    ...timing,
     user: companionState.user,
     repliesSent: companionState.repliesSent,
     inboxReplies: companionState.inboxReplies,
@@ -844,6 +1044,7 @@ export function getCompanionStatus() {
 }
 
 export async function startCompanionPairing(phoneInput: string): Promise<{ pairingCode: string; qrCode: string; phoneNumber: string }> {
+  expireCompanionPairingIfNeeded();
   const validation = formatAndValidatePhone(phoneInput);
   if (!validation.valid) {
     throw new Error(validation.error);
@@ -865,13 +1066,23 @@ export async function startCompanionPairing(phoneInput: string): Promise<{ pairi
     return { ...res, phoneNumber: cleanPhone };
   }
 
-  const msSinceLast = Date.now() - lastPairingRequestAt;
-  if (lastPairingRequestAt > 0 && msSinceLast < 90000) {
-    if (companionState.pairingCode && companionState.phoneNumber === cleanPhone) {
-      return { pairingCode: companionState.pairingCode, qrCode: companionState.qrCodeDataUrl, phoneNumber: cleanPhone };
-    }
-    const waitSec = Math.ceil((90000 - msSinceLast) / 1000);
-    throw new Error(`WhatsApp অ্যান্টি-ব্যান নিরাপত্তার জন্য ${waitSec} সেকেন্ড অপেক্ষা করে আবার চেষ্টা করুন (ঘন ঘন কোড নিলে নম্বর ব্যান হতে পারে)।`);
+  const timingBefore = getCompanionTimingFields();
+  if (
+    companionState.status === 'pairing' &&
+    companionState.pairingCode &&
+    companionState.phoneNumber === cleanPhone &&
+    isCompanionSocketAlive(companionSock) &&
+    timingBefore.remainingSeconds > 0
+  ) {
+    return {
+      pairingCode: companionState.pairingCode,
+      qrCode: companionState.qrCodeDataUrl,
+      phoneNumber: cleanPhone,
+    };
+  }
+
+  if (timingBefore.cooldownSeconds > 0) {
+    throw new Error(`নতুন কোড জেনারেট করার আগে আরও ${timingBefore.cooldownSeconds} সেকেন্ড অপেক্ষা করুন।`);
   }
 
   pairingInFlightPhone = cleanPhone;
@@ -879,11 +1090,17 @@ export async function startCompanionPairing(phoneInput: string): Promise<{ pairi
     try {
       manualDisconnect = false;
       reconnectAttempts = 0;
-      lastPairingRequestAt = Date.now();
+      companionVerifyPending = false;
+      clearCompanionExpiryTimer();
 
       destroyCompanionSocket();
       const myToken = activeCompanionToken;
 
+      await pendingCompanionCredsSave.catch(() => {});
+
+      companionState.pairingCode = '';
+      companionState.qrCodeDataUrl = '';
+      companionState.pairingStartedAt = 0;
       wipeCompanionSessionsDir();
 
       const { state, saveCreds } = await useMultiFileAuthState(COMPANION_SESSIONS_DIR);
@@ -911,7 +1128,7 @@ export async function startCompanionPairing(phoneInput: string): Promise<{ pairi
         markOnlineOnConnect: false,
         generateHighQualityLinkPreview: false,
         emitOwnEvents: false,
-        connectTimeoutMs: 60000,
+        connectTimeoutMs: 45000,
         keepAliveIntervalMs: 30000,
         defaultQueryTimeoutMs: 60000,
         retryRequestDelayMs: 2500,
@@ -919,8 +1136,8 @@ export async function startCompanionPairing(phoneInput: string): Promise<{ pairi
       });
 
       companionSock = sock;
-      sock.ev.on('creds.update', async () => {
-        if (myToken === activeCompanionToken) await saveCreds();
+      sock.ev.on('creds.update', () => {
+        void queueCompanionCredsSave(saveCreds, myToken);
       });
       setupCompanionSocketEvents(sock, myToken);
 
@@ -930,8 +1147,16 @@ export async function startCompanionPairing(phoneInput: string): Promise<{ pairi
           if (!resolved) {
             resolved = true;
             sock.ev.off('connection.update', onUpdate);
+            destroyCompanionSocket();
+            wipeCompanionSessionsDir();
+            companionState.status = 'disconnected';
             companionState.step = 'error';
+            companionState.pairingCode = '';
+            companionState.qrCodeDataUrl = '';
+            companionState.pairingStartedAt = 0;
             companionState.stepMessage = 'WhatsApp সার্ভার টাইমআউট হয়েছে। পুনরায় চেষ্টা করুন।';
+            companionState.lastConnectionStatus = 'Companion handshake timeout';
+            companionState.lastError = companionState.stepMessage;
             reject(new Error('Companion WhatsApp handshake timeout.'));
           }
         }, 35000);
@@ -944,11 +1169,11 @@ export async function startCompanionPairing(phoneInput: string): Promise<{ pairi
             clearTimeout(timer);
             sock.ev.off('connection.update', onUpdate);
             try {
-              await new Promise((r) => setTimeout(r, 900));
+              await new Promise((r) => setTimeout(r, 450));
               if (myToken !== activeCompanionToken || sock !== companionSock) {
                 return reject(new Error('Companion socket superseded'));
               }
-              const rawCode = await sock.requestPairingCode(cleanPhone);
+              const rawCode = await withCompanionTimeout(sock.requestPairingCode(cleanPhone), 15000);
               console.log(`[Companion Baileys] 8-digit pairing code generated for ${cleanPhone}: ${rawCode}`);
               const formatted =
                 rawCode.length === 8 && !rawCode.includes('-')
@@ -956,44 +1181,60 @@ export async function startCompanionPairing(phoneInput: string): Promise<{ pairi
                   : rawCode;
               const qrUrl = await QRCode.toDataURL(update.qr, { margin: 2, scale: 5 }).catch(() => '');
 
+              const now = Date.now();
+              lastPairingRequestAt = now;
               companionState.status = 'pairing';
               companionState.step = 'waiting_for_phone';
-              companionState.stepMessage = '২য় অ্যাকাউন্টের কোড প্রস্তুত! ফোনে কোডটি এন্টার করুন।';
+              companionState.stepMessage = '২য় অ্যাকাউন্টের কোড প্রস্তুত! ০২:০০ মিনিটের মধ্যে ফোনে কোডটি এন্টার করুন।';
               companionState.lastConnectionStatus = 'Companion pairing code active';
               companionState.pairingCode = formatted;
               companionState.qrCodeDataUrl = qrUrl;
-              companionState.pairingStartedAt = Date.now();
+              companionState.pairingStartedAt = now;
               companionState.lastError = null;
+              scheduleCompanionExpiryTimer();
               resolve({ pairingCode: formatted, qrCode: qrUrl });
             } catch (err: any) {
-              companionState.step = 'error';
-              companionState.stepMessage = `কোড ত্রুটি: ${err?.message || 'Error'}`;
-              reject(err);
-            }
-          } else if (update.connection === 'close') {
-            const err = update.lastDisconnect?.error as any;
-            if (err && !resolved) {
-              resolved = true;
-              clearTimeout(timer);
-              sock.ev.off('connection.update', onUpdate);
-              const statusCode = err?.output?.statusCode;
-              wipeCompanionSessionsDir();
-              if (statusCode !== 403 && statusCode !== 429) {
-                lastPairingRequestAt = 0;
+              const errStatus = (err as any)?.output?.statusCode;
+              if (errStatus === 403 || errStatus === 429) {
+                lastPairingRequestAt = Date.now();
               }
-              const friendly =
-                statusCode === 401
-                  ? 'পুরোনো অসম্পূর্ণ সেশন রিসেট করা হয়েছে — আবার কোড নিন।'
-                  : statusCode === 405
-                    ? 'WhatsApp সার্ভার হ্যান্ডশেক প্রত্যাখ্যান করেছে (405 Connection Failure)। কিছুক্ষণ অপেক্ষা করে চেষ্টা করুন।'
-                    : `WhatsApp সংযোগ বিচ্ছিন্ন (Code ${statusCode || 'Err'}): ${err?.message || 'Connection Failure'}`;
+              destroyCompanionSocket();
+              wipeCompanionSessionsDir();
               companionState.status = 'disconnected';
               companionState.step = 'error';
-              companionState.stepMessage = friendly;
-              companionState.lastConnectionStatus = `Closed (${statusCode || 'Err'}): ${err?.message || 'Connection Failure'}`;
-              companionState.lastError = friendly;
-              reject(new Error(friendly));
+              companionState.pairingCode = '';
+              companionState.qrCodeDataUrl = '';
+              companionState.pairingStartedAt = 0;
+              companionState.stepMessage = `কোড ত্রুটি: ${err?.message || 'Error'}`;
+              companionState.lastError = err?.message || 'Error';
+              reject(err);
             }
+          } else if (update.connection === 'close' && !resolved) {
+            resolved = true;
+            clearTimeout(timer);
+            sock.ev.off('connection.update', onUpdate);
+            const err = update.lastDisconnect?.error as any;
+            const statusCode = err?.output?.statusCode;
+            destroyCompanionSocket();
+            wipeCompanionSessionsDir();
+            if (statusCode === 403 || statusCode === 429) {
+              lastPairingRequestAt = Date.now();
+            }
+            const friendly =
+              statusCode === 401
+                ? 'পুরোনো অসম্পূর্ণ সেশন রিসেট করা হয়েছে — আবার কোড নিন।'
+                : statusCode === 405
+                  ? 'WhatsApp সার্ভার হ্যান্ডশেক প্রত্যাখ্যান করেছে (405 Connection Failure)। কিছুক্ষণ অপেক্ষা করে চেষ্টা করুন।'
+                  : `WhatsApp সংযোগ বিচ্ছিন্ন (Code ${statusCode || 'Err'}): ${err?.message || 'Connection Failure'}`;
+            companionState.status = 'disconnected';
+            companionState.step = 'error';
+            companionState.pairingCode = '';
+            companionState.qrCodeDataUrl = '';
+            companionState.pairingStartedAt = 0;
+            companionState.stepMessage = friendly;
+            companionState.lastConnectionStatus = `Closed (${statusCode || 'Err'}): ${err?.message || 'Connection Failure'}`;
+            companionState.lastError = friendly;
+            reject(new Error(friendly));
           }
         };
 
@@ -1011,7 +1252,9 @@ export async function startCompanionPairing(phoneInput: string): Promise<{ pairi
 
 export async function disconnectCompanionBot() {
   manualDisconnect = true;
+  companionVerifyPending = false;
   clearCompanionReconnectTimer();
+  clearCompanionExpiryTimer();
   reconnectAttempts = 0;
   lastPairingRequestAt = 0;
   if (companionSock) {

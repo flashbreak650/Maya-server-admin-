@@ -140,10 +140,22 @@ interface LiveStatusData {
   pairingCode?: string;
   qrCode?: string;
   remainingSeconds: number;
+  codeTotalSeconds?: number;
+  cooldownSeconds?: number;
+  cooldownTotalSeconds?: number;
+  pairingExpiresAt?: number;
+  cooldownUntil?: number;
   user?: any;
   lastError?: string | null;
   reconnectAttempts?: number;
   latestDisconnect?: LatestDisconnectInfo | null;
+}
+
+function formatTimerClock(seconds: number): string {
+  const safe = Math.max(0, Math.floor(seconds));
+  const mins = Math.floor(safe / 60);
+  const secs = safe % 60;
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
 interface ModerationSettings {
@@ -498,13 +510,14 @@ export default function App() {
           return {
             status: 'pairing',
             step: 'waiting_for_phone',
-            stepMessage: 'রিয়েল কোড প্রস্তুত! আপনার ফোনের WhatsApp থেকে কোডটি এন্টার করুন।',
+            stepMessage: 'রিয়েল কোড প্রস্তুত! ০২:০০ মিনিটের মধ্যে ফোনের WhatsApp থেকে কোডটি এন্টার করুন।',
             lastConnectionStatus: 'Pairing code active — waiting for confirmation',
             online: false,
             phoneNumber: parsed.phoneNumber || '',
             pairingCode: parsed.pairingCode,
             qrCode: parsed.qrCode || '',
             remainingSeconds: Math.max(0, 120 - Math.floor((Date.now() - parsed.startedAt) / 1000)),
+            pairingExpiresAt: parsed.startedAt + 120000,
           };
         }
       }
@@ -519,10 +532,31 @@ export default function App() {
     };
   });
 
-  // Pairing inputs & presentation
+  // Pairing inputs & live timing state
   const [phoneNumber, setPhoneNumber] = useState(localStorage.getItem('wg_phone') || '');
   const [isPairingLoading, setIsPairingLoading] = useState(false);
   const [pairingError, setPairingError] = useState<string | null>(null);
+  const [pairingExpiresAt, setPairingExpiresAt] = useState<number>(() => {
+    try {
+      const saved = sessionStorage.getItem('wg_active_pairing');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (parsed?.pairingCode && parsed?.startedAt && parsed.startedAt + 120000 > Date.now()) {
+          return parsed.startedAt + 120000;
+        }
+      }
+    } catch {}
+    return 0;
+  });
+  const [pairingCooldownUntil, setPairingCooldownUntil] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem('wg_pair_cooldown_until') || '0');
+      return Number.isFinite(saved) && saved > Date.now() ? saved : 0;
+    } catch {
+      return 0;
+    }
+  });
+  const [timerNowMs, setTimerNowMs] = useState<number>(() => Date.now());
   const [isCopied, setIsCopied] = useState(false);
   const [pairingMode, setPairingMode] = useState<'code' | 'qr'>('code');
   const [sessionPassphrase, setSessionPassphrase] = useState('');
@@ -800,6 +834,62 @@ export default function App() {
     return () => clearInterval(timer);
   }, []);
 
+  // Live 1-second timer tick for Pairing Code Expiry (120s) & Generator Cooldown (60s)
+  useEffect(() => {
+    if (!pairingExpiresAt && !pairingCooldownUntil) return;
+    const tick = () => {
+      const now = Date.now();
+      setTimerNowMs(now);
+
+      if (pairingExpiresAt > 0 && now >= pairingExpiresAt) {
+        setPairingExpiresAt(0);
+        try {
+          sessionStorage.removeItem('wg_active_pairing');
+        } catch {}
+        setLiveStatus((prev) => {
+          if (prev.status !== 'pairing') return prev;
+          return {
+            ...prev,
+            status: 'disconnected',
+            step: 'idle',
+            pairingCode: '',
+            qrCode: '',
+            remainingSeconds: 0,
+            pairingExpiresAt: 0,
+            stepMessage: isBn
+              ? 'কোডের মেয়াদ (০২:০০) শেষ হয়েছে। নতুন কোড জেনারেট করুন।'
+              : 'Pairing code expired (02:00). Generate a new code.',
+            lastConnectionStatus: 'Pairing code expired — ready for new code',
+          };
+        });
+      }
+
+      if (pairingCooldownUntil > 0 && now >= pairingCooldownUntil) {
+        setPairingCooldownUntil(0);
+        try {
+          localStorage.removeItem('wg_pair_cooldown_until');
+        } catch {}
+      }
+    };
+
+    tick();
+    const interval = setInterval(tick, 1000);
+    return () => clearInterval(interval);
+  }, [pairingExpiresAt, pairingCooldownUntil, isBn]);
+
+  const liveCodeRemainingSec =
+    pairingExpiresAt > timerNowMs ? Math.max(0, Math.ceil((pairingExpiresAt - timerNowMs) / 1000)) : 0;
+  const liveCooldownRemainingSec =
+    pairingCooldownUntil > timerNowMs ? Math.max(0, Math.ceil((pairingCooldownUntil - timerNowMs) / 1000)) : 0;
+  const codeProgressPct = Math.max(
+    0,
+    Math.min(100, Math.round((liveCodeRemainingSec / (liveStatus.codeTotalSeconds || 120)) * 100))
+  );
+  const cooldownProgressPct = Math.max(
+    0,
+    Math.min(100, Math.round((liveCooldownRemainingSec / (liveStatus.cooldownTotalSeconds || 60)) * 100))
+  );
+
   // Groups & Real-Time Group Inbox State
   const [groups, setGroups] = useState<GroupItem[]>([]);
   const [inboxSelectedGroupId, setInboxSelectedGroupId] = useState<string | null>(null);
@@ -933,14 +1023,26 @@ export default function App() {
       'Content-Type': 'application/json',
       ...(adminToken ? { 'x-admin-token': adminToken } : {}),
     };
+    const timeoutMs = cleanPath.includes('/pair') ? 42000 : 18000;
+
+    const doFetch = async (targetUrl: string, credMode: RequestCredentials) => {
+      const controller = new AbortController();
+      const timeoutHandle = setTimeout(() => controller.abort(), timeoutMs);
+      try {
+        return await fetch(targetUrl, {
+          method,
+          headers,
+          body: body ? JSON.stringify(body) : undefined,
+          credentials: credMode,
+          signal: controller.signal,
+        });
+      } finally {
+        clearTimeout(timeoutHandle);
+      }
+    };
 
     try {
-      const res = await fetch(url, {
-        method,
-        headers,
-        body: body ? JSON.stringify(body) : undefined,
-        credentials: 'include',
-      });
+      const res = await doFetch(url, 'include');
 
       const rawText = await res.text();
       let data: any = {};
@@ -966,18 +1068,23 @@ export default function App() {
       }
 
       if (!res.ok) {
-        throw new Error(data.error || `HTTP ${res.status}`);
+        const apiErr = new Error(data.error || `HTTP ${res.status}`) as any;
+        apiErr.status = res.status;
+        apiErr.data = data;
+        throw apiErr;
       }
       return data;
     } catch (err: any) {
+      if (err?.name === 'AbortError') {
+        throw new Error(
+          isBn
+            ? 'সার্ভার থেকে উত্তর আসতে বেশি সময় লাগছে (Timeout)। অনুগ্রহ করে পুনরায় চেষ্টা করুন।'
+            : 'Request timed out waiting for server response. Please try again.'
+        );
+      }
       if (base && (err.name === 'TypeError' || String(err.message).includes('Failed to fetch'))) {
         console.warn(`Fetch to custom server ${base} failed (${err.message}). Falling back to local app server...`);
-        const fallbackRes = await fetch(cleanPath, {
-          method,
-          headers,
-          body: body ? JSON.stringify(body) : undefined,
-          credentials: 'same-origin',
-        });
+        const fallbackRes = await doFetch(cleanPath, 'same-origin');
         const fallbackText = await fallbackRes.text();
         let fallbackData: any = {};
         try {
@@ -990,7 +1097,10 @@ export default function App() {
           throw new Error(fallbackData.error || 'PIN Required');
         }
         if (!fallbackRes.ok) {
-          throw new Error(fallbackData.error || `HTTP ${fallbackRes.status}`);
+          const fbErr = new Error(fallbackData.error || `HTTP ${fallbackRes.status}`) as any;
+          fbErr.status = fallbackRes.status;
+          fbErr.data = fallbackData;
+          throw fbErr;
         }
         return fallbackData;
       }
@@ -1009,38 +1119,59 @@ export default function App() {
       const prev = liveStatusRef.current;
 
       if (data.online) {
+        setPairingExpiresAt(0);
+        setPairingCooldownUntil(0);
         try {
           sessionStorage.removeItem('wg_active_pairing');
+          localStorage.removeItem('wg_pair_cooldown_until');
         } catch {}
         setPairingError(null);
+      } else {
+        if (data.status === 'pairing' && data.pairingCode) {
+          const nextExp =
+            data.pairingExpiresAt && data.pairingExpiresAt > Date.now()
+              ? data.pairingExpiresAt
+              : data.remainingSeconds > 0
+                ? Date.now() + data.remainingSeconds * 1000
+                : 0;
+          if (nextExp > Date.now()) {
+            setPairingExpiresAt(nextExp);
+          }
+        } else {
+          setPairingExpiresAt(0);
+          if (data.status !== 'disconnected' || data.lastError) {
+            try {
+              sessionStorage.removeItem('wg_active_pairing');
+            } catch {}
+          }
+        }
+
+        if (data.cooldownUntil && data.cooldownUntil > Date.now()) {
+          setPairingCooldownUntil(data.cooldownUntil);
+          try {
+            localStorage.setItem('wg_pair_cooldown_until', String(data.cooldownUntil));
+          } catch {}
+        } else if (data.cooldownSeconds && data.cooldownSeconds > 0) {
+          const cd = Date.now() + data.cooldownSeconds * 1000;
+          setPairingCooldownUntil(cd);
+          try {
+            localStorage.setItem('wg_pair_cooldown_until', String(cd));
+          } catch {}
+        }
       }
 
-      // Guard: if a valid pairing code is still active (< 120s) in sessionStorage, do not wipe it on a transient disconnected poll
+      // Only preserve active pairing code from sessionStorage if server simply returned idle disconnect without error and code has not expired
       let merged = data;
-      if (!data.online && !data.pairingCode && data.status === 'disconnected' && !data.lastError) {
+      if (!data.online && !data.pairingCode && data.status === 'disconnected' && !data.lastError && data.step === 'idle') {
         try {
           const saved = sessionStorage.getItem('wg_active_pairing');
           if (saved) {
-            const parsed = JSON.parse(saved);
-            if (parsed?.pairingCode && parsed?.startedAt && Date.now() - parsed.startedAt < 120000) {
-              merged = {
-                ...data,
-                status: 'pairing',
-                step: 'waiting_for_phone',
-                pairingCode: parsed.pairingCode,
-                qrCode: parsed.qrCode || prev.qrCode,
-                phoneNumber: parsed.phoneNumber || prev.phoneNumber,
-                stepMessage: prev.stepMessage || data.stepMessage,
-                lastConnectionStatus: prev.lastConnectionStatus || 'Pairing code active — waiting for phone confirmation',
-              };
-            } else {
-              sessionStorage.removeItem('wg_active_pairing');
-            }
+            sessionStorage.removeItem('wg_active_pairing');
           }
         } catch {}
       }
 
-      // Only trigger React state update when meaningful connection fields change (prevents periodic re-render wobble)
+      // Only trigger React state update when meaningful connection fields change
       const changed =
         prev.status !== merged.status ||
         prev.step !== merged.step ||
@@ -1051,6 +1182,8 @@ export default function App() {
         prev.qrCode !== merged.qrCode ||
         prev.phoneNumber !== merged.phoneNumber ||
         prev.lastError !== merged.lastError ||
+        prev.pairingExpiresAt !== merged.pairingExpiresAt ||
+        prev.cooldownUntil !== merged.cooldownUntil ||
         prev.latestDisconnect?.id !== merged.latestDisconnect?.id ||
         prev.latestDisconnect?.resolvedAt !== merged.latestDisconnect?.resolvedAt ||
         prev.user?.id !== merged.user?.id ||
@@ -1631,6 +1764,11 @@ export default function App() {
           : '2nd account pairing code ready!'
       );
     } catch (err: any) {
+      if (err?.data?.status) {
+        setCompanionStatus(err.data.status);
+      } else {
+        await loadCompanionStatus().catch(() => {});
+      }
       setCompanionPairingError(err?.message || 'Pairing failed');
       showNotification((isBn ? 'পেয়ারিং ব্যর্থ: ' : 'Pairing failed: ') + err.message);
     } finally {
@@ -2144,7 +2282,7 @@ export default function App() {
     }
   };
 
-  // Start real WhatsApp pairing flow (protected against double-clicks & redundant calls)
+  // Start real WhatsApp pairing flow (protected against double-clicks & enforces 60s generator cooldown)
   const handleStartPairing = async (forceNew = false) => {
     if (pairingLockRef.current) return;
 
@@ -2158,6 +2296,15 @@ export default function App() {
     if (clean.length < 10) {
       setPairingError(isBn ? 'সঠিক আন্তর্জাতিক ফোন নম্বর লিখুন (e.g. 88017XXXXXXXX)' : 'Enter valid phone number (e.g. 88017XXXXXXXX)');
       showNotification(isBn ? 'সঠিক ফোন নম্বর দিন' : 'Enter valid phone number');
+      return;
+    }
+
+    if (liveCooldownRemainingSec > 0 && (forceNew || liveStatus.status !== 'pairing' || liveStatus.phoneNumber !== clean)) {
+      const waitMsg = isBn
+        ? `নতুন কোড নেওয়ার আগে আরও ${formatTimerClock(liveCooldownRemainingSec)} অপেক্ষা করুন।`
+        : `Please wait ${formatTimerClock(liveCooldownRemainingSec)} before requesting a new code.`;
+      setPairingError(waitMsg);
+      showNotification(waitMsg);
       return;
     }
 
@@ -2176,7 +2323,23 @@ export default function App() {
     try {
       const res = await callApi('/api/whatsapp/pair', 'POST', { phoneNumber: clean, forceNew });
       if (res.pairingCode) {
-        const startedAt = Date.now();
+        const now = Date.now();
+        const codeSec = Number(res.remainingSeconds || 120);
+        const expiresAt = Number(res.pairingExpiresAt || now + codeSec * 1000);
+        const cooldownUntil =
+          Number(res.cooldownUntil || 0) ||
+          (Number(res.cooldownSeconds || 0) > 0 ? now + Number(res.cooldownSeconds) * 1000 : 0);
+        const startedAt = expiresAt - (Number(res.codeTotalSeconds || 120) * 1000);
+
+        setPairingExpiresAt(expiresAt);
+        setTimerNowMs(now);
+        if (cooldownUntil > now) {
+          setPairingCooldownUntil(cooldownUntil);
+          try {
+            localStorage.setItem('wg_pair_cooldown_until', String(cooldownUntil));
+          } catch {}
+        }
+
         try {
           sessionStorage.setItem(
             'wg_active_pairing',
@@ -2194,8 +2357,8 @@ export default function App() {
           status: 'pairing',
           step: 'waiting_for_phone',
           stepMessage: isBn
-            ? 'রিয়েল কোড প্রস্তুত! আপনার ফোনের WhatsApp থেকে কোডটি এন্টার করুন।'
-            : 'Real pairing code ready! Enter it in WhatsApp on your phone.',
+            ? 'রিয়েল কোড প্রস্তুত! ০২:০০ মিনিটের মধ্যে ফোনের WhatsApp থেকে কোডটি এন্টার করুন।'
+            : 'Real pairing code ready! Enter it in WhatsApp within 02:00.',
           lastConnectionStatus: res.alreadyPairing
             ? 'Active pairing code reused'
             : 'Pairing code generated — waiting for confirmation',
@@ -2203,7 +2366,12 @@ export default function App() {
           phoneNumber: clean,
           pairingCode: res.pairingCode,
           qrCode: res.qrCode || prev.qrCode || '',
-          remainingSeconds: 120,
+          remainingSeconds: codeSec,
+          codeTotalSeconds: Number(res.codeTotalSeconds || 120),
+          cooldownSeconds: Number(res.cooldownSeconds || 0),
+          cooldownTotalSeconds: Number(res.cooldownTotalSeconds || 60),
+          pairingExpiresAt: expiresAt,
+          cooldownUntil,
           lastError: null,
         }));
         showNotification(
@@ -2212,8 +2380,11 @@ export default function App() {
             : isBn ? 'রিয়েল WhatsApp পেয়ারিং কোড তৈরি হয়েছে!' : 'Real pairing code generated!'
         );
       } else if (res.alreadyConnected) {
+        setPairingExpiresAt(0);
+        setPairingCooldownUntil(0);
         try {
           sessionStorage.removeItem('wg_active_pairing');
+          localStorage.removeItem('wg_pair_cooldown_until');
         } catch {}
         showNotification(isBn ? 'ইতিমধ্যে WhatsApp কানেক্টেড রয়েছে!' : 'WhatsApp is already connected!');
         pairingLockRef.current = false;
@@ -2221,9 +2392,21 @@ export default function App() {
       }
     } catch (err: any) {
       const msg = err.message || (isBn ? 'WhatsApp সার্ভারের সাথে সংযোগে সমস্যা হয়েছে' : 'Connection error');
+      const errCooldownUntil =
+        Number(err?.data?.cooldownUntil || 0) ||
+        (Number(err?.data?.cooldownSeconds || 0) > 0 ? Date.now() + Number(err.data.cooldownSeconds) * 1000 : 0);
+      if (errCooldownUntil > Date.now()) {
+        setPairingCooldownUntil(errCooldownUntil);
+        setTimerNowMs(Date.now());
+        try {
+          localStorage.setItem('wg_pair_cooldown_until', String(errCooldownUntil));
+        } catch {}
+      }
       setPairingError(msg);
       setLiveStatus((prev) => ({
         ...prev,
+        status: prev.pairingCode && liveCodeRemainingSec > 0 ? prev.status : 'disconnected',
+        step: prev.pairingCode && liveCodeRemainingSec > 0 ? prev.step : 'error',
         lastConnectionStatus: `Error: ${msg}`,
       }));
       showNotification(msg);
@@ -2234,8 +2417,11 @@ export default function App() {
   };
 
   const handleDisconnect = async () => {
+    setPairingExpiresAt(0);
+    setPairingCooldownUntil(0);
     try {
       sessionStorage.removeItem('wg_active_pairing');
+      localStorage.removeItem('wg_pair_cooldown_until');
     } catch {}
     try {
       await callApi('/api/whatsapp/disconnect', 'POST');
@@ -2548,7 +2734,7 @@ export default function App() {
         companionStatusRef.current.status === 'connecting' ||
         activePageRef.current === 'pairing' ||
         activePageRef.current === 'companion';
-      const delay = isActivelyPairing ? 3000 : activePageRef.current === 'groups' ? 10000 : 15000;
+      const delay = isActivelyPairing ? 1500 : activePageRef.current === 'groups' ? 10000 : 15000;
 
       pollIntervalRef.current = setTimeout(async () => {
         if (!mounted) return;
@@ -5105,17 +5291,48 @@ export default function App() {
 
                   <button
                     type="button"
-                    className={`min-h-[44px] w-full px-4 py-2.5 rounded-[12px] bg-gradient-to-r from-[#098a5c] to-[#07734c] hover:from-[#077850] hover:to-[#066341] disabled:opacity-60 text-white text-xs font-extrabold shadow-[0_4px_14px_rgba(8,127,85,0.22)] flex items-center justify-center gap-2 whitespace-nowrap transition-all duration-150 active:scale-[0.985] cursor-pointer ${isPairingLoading ? 'opacity-80 pointer-events-none' : ''}`}
+                    className={`min-h-[44px] w-full px-4 py-2.5 rounded-[12px] bg-gradient-to-r from-[#098a5c] to-[#07734c] hover:from-[#077850] hover:to-[#066341] disabled:opacity-60 disabled:cursor-not-allowed text-white text-xs font-extrabold shadow-[0_4px_14px_rgba(8,127,85,0.22)] flex items-center justify-center gap-2 whitespace-nowrap transition-all duration-150 active:scale-[0.985] cursor-pointer ${isPairingLoading ? 'opacity-80 pointer-events-none' : ''}`}
                     onClick={() => handleStartPairing(false)}
-                    disabled={isPairingLoading}
+                    disabled={isPairingLoading || liveCooldownRemainingSec > 0}
                   >
                     {isPairingLoading ? (
                       <RefreshCw size={15} className="animate-spin shrink-0" />
                     ) : (
                       <KeyRound size={15} className="shrink-0" />
                     )}
-                    <span>{t.genPairCodeBtn}</span>
+                    <span className="tabular-nums">
+                      {isPairingLoading
+                        ? isBn
+                          ? 'কোড জেনারেট হচ্ছে...'
+                          : 'Generating Pairing Code...'
+                        : liveCooldownRemainingSec > 0
+                        ? isBn
+                          ? `অপেক্ষা করুন (${formatTimerClock(liveCooldownRemainingSec)})`
+                          : `Please Wait (${formatTimerClock(liveCooldownRemainingSec)})`
+                        : t.genPairCodeBtn}
+                    </span>
                   </button>
+
+                  {liveCooldownRemainingSec > 0 && (
+                    <div className="mt-2.5 p-2.5 rounded-xl bg-amber-50/80 border border-amber-200/80 space-y-1.5 text-left">
+                      <div className="flex items-center justify-between gap-2 text-[11px]">
+                        <span className="font-bold text-amber-900">
+                          {isBn
+                            ? 'নতুন কোড জেনারেট করতে অপেক্ষা করুন (প্রতি ১ মিনিটে ১ বার)'
+                            : 'Generator cooldown active (1 request per 60s)'}
+                        </span>
+                        <span className="font-mono font-extrabold text-amber-800 tabular-nums shrink-0">
+                          {formatTimerClock(liveCooldownRemainingSec)}
+                        </span>
+                      </div>
+                      <div className="w-full h-1.5 rounded-full bg-amber-200/70 overflow-hidden">
+                        <div
+                          className="h-full bg-amber-600 transition-all duration-1000"
+                          style={{ width: `${cooldownProgressPct}%` }}
+                        />
+                      </div>
+                    </div>
+                  )}
 
                   {/* Clean Hairline Connection Status Strip */}
                   <div className="mt-4 pt-3.5 border-t border-emerald-950/[0.06] space-y-2 text-left">
@@ -5124,21 +5341,23 @@ export default function App() {
                         {isBn ? 'কানেকশন স্ট্যাটাস' : 'Connection Status'}
                       </span>
                       <span
-                        className={`inline-flex items-center gap-1.5 font-extrabold text-[11px] ${
-                          liveStatus.status === 'pairing'
+                        className={`inline-flex items-center gap-1.5 font-extrabold text-[11px] tabular-nums ${
+                          liveStatus.status === 'pairing' && liveCodeRemainingSec > 0
                             ? 'text-[#087f55]'
                             : liveStatus.status === 'connecting' || isPairingLoading
                             ? 'text-amber-700'
                             : 'text-[#64748b]'
                         }`}
                       >
-                        {(isPairingLoading || liveStatus.status === 'connecting' || liveStatus.status === 'pairing') && (
+                        {(isPairingLoading || liveStatus.status === 'connecting') && (
                           <RefreshCw size={11} className="animate-spin shrink-0" />
                         )}
                         {isPairingLoading || liveStatus.status === 'connecting'
                           ? isBn ? 'সংযোগ হচ্ছে...' : 'Connecting...'
-                          : liveStatus.status === 'pairing'
-                          ? isBn ? 'পেয়ারিং সক্রিয়' : 'Pairing Active'
+                          : liveStatus.status === 'pairing' && liveCodeRemainingSec > 0
+                          ? isBn
+                            ? `কোড সক্রিয় (${formatTimerClock(liveCodeRemainingSec)})`
+                            : `Pairing Active (${formatTimerClock(liveCodeRemainingSec)})`
                           : isBn ? 'ডিসকানেক্টেড' : 'Disconnected'}
                       </span>
                     </div>
@@ -5159,19 +5378,39 @@ export default function App() {
                     )}
                   </div>
 
-                  {/* Display generated code or QR */}
-                  {(liveStatus.pairingCode || liveStatus.qrCode) && (
+                  {/* Display generated code or QR with live 02:00 timing countdown */}
+                  {(liveStatus.pairingCode || liveStatus.qrCode) && liveCodeRemainingSec > 0 && (
                     <div className="mt-4 pt-4 border-t border-emerald-950/[0.06] text-left">
                       <div className="flex justify-between items-center text-xs font-extrabold text-[#0f291e]">
                         <span>{isBn ? 'অফিশিয়াল পেয়ারিং কোড' : 'Official Pairing Code'}</span>
-                        <span className="text-[#087f55] font-bold">Active</span>
+                        <span
+                          className={`font-mono font-extrabold tabular-nums ${
+                            liveCodeRemainingSec <= 30 ? 'text-amber-700' : 'text-[#087f55]'
+                          }`}
+                        >
+                          {isBn ? 'মেয়াদ বাকি: ' : 'Expires in: '}
+                          {formatTimerClock(liveCodeRemainingSec)}
+                        </span>
+                      </div>
+                      <div className="w-full h-1.5 rounded-full bg-emerald-950/10 overflow-hidden mt-2">
+                        <div
+                          className={`h-full transition-all duration-1000 ${
+                            liveCodeRemainingSec <= 30 ? 'bg-amber-500' : 'bg-[#087f55]'
+                          }`}
+                          style={{ width: `${codeProgressPct}%` }}
+                        />
                       </div>
 
                       {pairingMode === 'code' ? (
                         <div className="mt-2.5 p-4 rounded-2xl bg-[#f4faf6] border border-emerald-950/[0.08] text-center">
-                          <h2 className="text-2xl sm:text-3xl font-mono font-extrabold tracking-[0.22em] text-[#087f55] tabular-nums my-2">
+                          <h2 className="text-2xl sm:text-3xl font-mono font-extrabold tracking-[0.22em] text-[#087f55] tabular-nums my-2 select-all">
                             {liveStatus.pairingCode}
                           </h2>
+                          <p className="text-[11px] text-[#5f7368] mb-2">
+                            {isBn
+                              ? 'WhatsApp অ্যাপের Linked Devices এ গিয়ে কোডটি লিখুন এবং ফোনে কনফার্ম চাপুন'
+                              : 'Enter this code in WhatsApp > Linked Devices and confirm on your phone'}
+                          </p>
                           <div className="grid grid-cols-2 gap-2.5 mt-3">
                             <button
                               type="button"
@@ -5183,10 +5422,15 @@ export default function App() {
                             <button
                               type="button"
                               onClick={() => handleStartPairing(true)}
-                              disabled={isPairingLoading}
-                              className="min-h-[42px] px-3.5 py-2 rounded-[11px] bg-white hover:bg-[#f6fbf8] text-[#0f291e] border border-emerald-950/12 text-xs font-bold flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors cursor-pointer"
+                              disabled={isPairingLoading || liveCooldownRemainingSec > 0}
+                              className="min-h-[42px] px-3.5 py-2 rounded-[11px] bg-white hover:bg-[#f6fbf8] disabled:opacity-60 disabled:cursor-not-allowed text-[#0f291e] border border-emerald-950/12 text-xs font-bold flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors cursor-pointer tabular-nums"
                             >
-                              <RefreshCw size={14} /> {t.getNewCodeBtn}
+                              <RefreshCw size={14} className={isPairingLoading ? 'animate-spin' : ''} />{' '}
+                              {liveCooldownRemainingSec > 0
+                                ? isBn
+                                  ? `অপেক্ষা (${formatTimerClock(liveCooldownRemainingSec)})`
+                                  : `Wait (${formatTimerClock(liveCooldownRemainingSec)})`
+                                : t.getNewCodeBtn}
                             </button>
                           </div>
                         </div>

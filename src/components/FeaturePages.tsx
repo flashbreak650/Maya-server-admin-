@@ -108,6 +108,11 @@ export interface CompanionStatusView {
   pairingCode?: string;
   qrCode?: string;
   remainingSeconds: number;
+  codeTotalSeconds?: number;
+  cooldownSeconds?: number;
+  cooldownTotalSeconds?: number;
+  pairingExpiresAt?: number;
+  cooldownUntil?: number;
   user?: any;
   repliesSent: number;
   inboxReplies: number;
@@ -2914,6 +2919,48 @@ export function CompanionBotPage({
   const [phoneInput, setPhoneInput] = useState(status.phoneNumber || '');
   const [modeTab, setModeTab] = useState<'code' | 'qr'>('code');
   const [copiedCode, setCopiedCode] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [companionExpiresAt, setCompanionExpiresAt] = useState<number>(() =>
+    status.pairingExpiresAt || (status.remainingSeconds > 0 ? Date.now() + status.remainingSeconds * 1000 : 0)
+  );
+  const [companionCooldownUntil, setCompanionCooldownUntil] = useState<number>(() =>
+    status.cooldownUntil || (status.cooldownSeconds && status.cooldownSeconds > 0 ? Date.now() + status.cooldownSeconds * 1000 : 0)
+  );
+
+  React.useEffect(() => {
+    if (status.pairingExpiresAt && status.pairingExpiresAt > Date.now()) {
+      setCompanionExpiresAt(status.pairingExpiresAt);
+    } else if (status.status === 'pairing' && status.remainingSeconds > 0) {
+      setCompanionExpiresAt(Date.now() + status.remainingSeconds * 1000);
+    } else if (status.status !== 'pairing') {
+      setCompanionExpiresAt(0);
+    }
+    if (status.cooldownUntil && status.cooldownUntil > Date.now()) {
+      setCompanionCooldownUntil(status.cooldownUntil);
+    } else if (status.cooldownSeconds && status.cooldownSeconds > 0) {
+      setCompanionCooldownUntil(Date.now() + status.cooldownSeconds * 1000);
+    } else if (!status.cooldownSeconds) {
+      setCompanionCooldownUntil(0);
+    }
+  }, [status.status, status.remainingSeconds, status.pairingExpiresAt, status.cooldownSeconds, status.cooldownUntil]);
+
+  React.useEffect(() => {
+    if (!companionExpiresAt && !companionCooldownUntil) return;
+    const t = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, [companionExpiresAt, companionCooldownUntil]);
+
+  const liveCodeSec =
+    companionExpiresAt > nowMs ? Math.max(0, Math.ceil((companionExpiresAt - nowMs) / 1000)) : 0;
+  const liveCooldownSec =
+    companionCooldownUntil > nowMs ? Math.max(0, Math.ceil((companionCooldownUntil - nowMs) / 1000)) : 0;
+  const formatClock = (sec: number) => {
+    const m = Math.floor(sec / 60);
+    const s = sec % 60;
+    return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+  };
+  const codeTotalSec = status.codeTotalSeconds || 120;
+  const codeProgressPct = Math.max(0, Math.min(100, Math.round((liveCodeSec / codeTotalSec) * 100)));
 
   const [companionEnabled, setCompanionEnabled] = useState<boolean>(settings.companionEnabled !== false);
   const [companionName, setCompanionName] = useState<string>(settings.companionName || 'নিলা (Nila)');
@@ -3048,17 +3095,17 @@ export function CompanionBotPage({
           </div>
           <span
             className={`text-[11px] font-extrabold ${
-              status.online ? 'text-emerald-700' : status.status === 'pairing' ? 'text-amber-700' : 'text-slate-500'
+              status.online ? 'text-emerald-700' : status.status === 'pairing' && liveCodeSec > 0 ? 'text-amber-700' : 'text-slate-500'
             }`}
           >
             {status.online
               ? isBn
                 ? '● অনলাইন ও কানেক্টেড'
                 : '● Online & Connected'
-              : status.status === 'pairing'
+              : status.status === 'pairing' && liveCodeSec > 0
               ? isBn
-                ? '● কোড অ্যাক্টিভ'
-                : '● Code Active'
+                ? `● কোড অ্যাক্টিভ (${formatClock(liveCodeSec)})`
+                : `● Code Active (${formatClock(liveCodeSec)})`
               : isBn
               ? '○ ডিসকানেক্টেড'
               : '○ Disconnected'}
@@ -3131,14 +3178,37 @@ export function CompanionBotPage({
               />
               <button
                 type="button"
-                disabled={isPairing || !phoneInput.trim()}
+                disabled={isPairing || !phoneInput.trim() || (liveCooldownSec > 0 && liveCodeSec <= 0)}
                 onClick={() => onPair(phoneInput)}
-                className="btn primary"
+                className="btn primary disabled:opacity-60"
               >
                 {isPairing ? <RefreshCw size={12} className="animate-spin" /> : <Smartphone size={12} />}
-                <span>{isPairing ? (isBn ? 'কোড তৈরি হচ্ছে...' : 'Generating...') : isBn ? '৮-ডিজিট কোড নিন' : 'Get Pairing Code'}</span>
+                <span className="tabular-nums whitespace-nowrap">
+                  {isPairing
+                    ? isBn
+                      ? 'কোড তৈরি হচ্ছে...'
+                      : 'Generating...'
+                    : liveCooldownSec > 0 && liveCodeSec <= 0
+                    ? isBn
+                      ? `অপেক্ষা করুন (${formatClock(liveCooldownSec)})`
+                      : `Wait (${formatClock(liveCooldownSec)})`
+                    : isBn
+                    ? '৮-ডিজিট কোড নিন'
+                    : 'Get Pairing Code'}
+                </span>
               </button>
             </div>
+
+            {liveCooldownSec > 0 && (
+              <div className="px-3 py-2 rounded-xl bg-amber-50/80 border border-amber-200/80 flex items-center justify-between text-[11px] text-amber-900">
+                <span className="font-semibold">
+                  {isBn
+                    ? 'নতুন কোড নেওয়ার আগে নির্দিষ্ট বিরতি চলছে'
+                    : 'Generator wait window before requesting a fresh code'}
+                </span>
+                <span className="font-mono font-extrabold tabular-nums">{formatClock(liveCooldownSec)}</span>
+              </div>
+            )}
 
             {pairingError && (
               <div className="p-2.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-[11px] font-bold">
@@ -3146,14 +3216,32 @@ export function CompanionBotPage({
               </div>
             )}
 
-            {modeTab === 'code' && status.pairingCode && (
-              <div className="policy-box text-center space-y-2">
-                <div className="text-[11px] font-bold text-[#145339]">
-                  {isBn
-                    ? `আপনার ২য় ফোনের WhatsApp > Linked Devices > Link with phone number-এ নিচের কোডটি লিখুন (${status.remainingSeconds} সে.)`
-                    : `Enter this code in WhatsApp > Linked Devices (${status.remainingSeconds}s)`}
+            {modeTab === 'code' && status.pairingCode && liveCodeSec > 0 && (
+              <div className="policy-box text-center space-y-2.5">
+                <div className="flex items-center justify-between gap-2 text-[11px]">
+                  <span className="font-bold text-[#145339]">
+                    {isBn
+                      ? 'WhatsApp > Linked Devices > Phone Number-এ লিখুন'
+                      : 'Enter in WhatsApp > Linked Devices'}
+                  </span>
+                  <span
+                    className={`font-mono font-extrabold tabular-nums ${
+                      liveCodeSec <= 30 ? 'text-amber-700' : 'text-[#087f55]'
+                    }`}
+                  >
+                    {isBn ? 'মেয়াদ: ' : 'Expires: '}
+                    {formatClock(liveCodeSec)}
+                  </span>
                 </div>
-                <div className="font-mono text-2xl font-black tracking-[0.22em] text-[#087f55] select-all">
+                <div className="w-full h-1.5 rounded-full bg-emerald-950/10 overflow-hidden">
+                  <div
+                    className={`h-full transition-all duration-1000 ${
+                      liveCodeSec <= 30 ? 'bg-amber-500' : 'bg-[#087f55]'
+                    }`}
+                    style={{ width: `${codeProgressPct}%` }}
+                  />
+                </div>
+                <div className="font-mono text-2xl font-black tracking-[0.22em] text-[#087f55] select-all tabular-nums">
                   {status.pairingCode}
                 </div>
                 <button type="button" onClick={copyPairingCode} className="btn outline">
@@ -3163,15 +3251,17 @@ export function CompanionBotPage({
               </div>
             )}
 
-            {modeTab === 'qr' && status.qrCode && (
+            {modeTab === 'qr' && status.qrCode && liveCodeSec > 0 && (
               <div className="subpanel-soft flex flex-col items-center gap-2">
                 <img
                   src={status.qrCode}
                   alt="Companion WhatsApp QR"
                   className="w-44 h-44 rounded-lg border border-emerald-950/[0.08] bg-white p-1"
                 />
-                <span className="text-[10.5px] text-[#5f7368]">
-                  {isBn ? '২য় WhatsApp থেকে QR স্ক্যান করুন' : 'Scan QR from your 2nd WhatsApp'}
+                <span className="text-[11px] font-bold text-[#145339] tabular-nums">
+                  {isBn
+                    ? `২য় WhatsApp থেকে QR স্ক্যান করুন (${formatClock(liveCodeSec)})`
+                    : `Scan QR from your 2nd WhatsApp (${formatClock(liveCodeSec)})`}
                 </span>
               </div>
             )}
