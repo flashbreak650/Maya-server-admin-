@@ -700,7 +700,7 @@ export function saveDatabase() {
   saveTimeout = setTimeout(() => {
     saveTimeout = null;
     void flushDatabaseAsync();
-  }, 1200);
+  }, 2500);
 }
 
 // Initialize on start
@@ -2429,6 +2429,45 @@ async function resolveMentionAllInGroupContent(
   };
 }
 
+// -------------------------------------------------------------
+// ANTI-BAN HUMAN-PACING & LARGE-GROUP RATE GUARD FOR OUTBOUND MESSAGES
+// -------------------------------------------------------------
+const globalOutboundTimestamps: number[] = [];
+const perGroupOutboundTimestamps = new Map<string, number[]>();
+const newMemberDmGlobalTimestamps: number[] = [];
+let outboundSendChain: Promise<void> = Promise.resolve();
+let lastOutboundDispatchedAt = 0;
+let globalRateLimitPauseUntil = 0;
+
+function pruneRecentTs(list: number[], windowMs: number, now: number) {
+  while (list.length > 0 && now - list[0] > windowMs) {
+    list.shift();
+  }
+}
+
+function enqueueOutboundTask<T>(fn: () => Promise<T>): Promise<T> {
+  const next = outboundSendChain.catch(() => {}).then(fn);
+  outboundSendChain = next.then(
+    () => undefined,
+    () => undefined
+  );
+  return next;
+}
+
+export async function safeReactMessage(
+  sock: WASocket,
+  jid: string,
+  key: proto.IMessageKey | null | undefined,
+  emoji: string
+): Promise<void> {
+  if (!sock || !jid || !key?.id) return;
+  if (Date.now() < globalRateLimitPauseUntil) return;
+  try {
+    await new Promise((r) => setTimeout(r, 180 + Math.floor(Math.random() * 240)));
+    await sock.sendMessage(jid, { react: { text: emoji, key } });
+  } catch {}
+}
+
 export async function safeSendMessage(
   sock: WASocket,
   jid: string,
@@ -2436,92 +2475,145 @@ export async function safeSendMessage(
   options?: any
 ): Promise<boolean> {
   const preparedContent = await resolveMentionAllInGroupContent(sock, jid, content).catch(() => content);
-  const settings = getSettings();
-  const shouldShowTyping =
-    settings.botTypingEnabled !== false &&
-    !preparedContent?.delete &&
-    !options?.skipTyping &&
-    Boolean(sock?.user) &&
-    Boolean((sock as any)?.ws?.isOpen ?? true);
+  const isDeleteOp = Boolean(preparedContent?.delete);
+  const isUrgentControl = Boolean(options?.isDashboardOutgoing || options?.isRecoveryNotice || options?.urgent);
 
-  try {
-    if (shouldShowTyping) {
-      try {
-        await sock.sendPresenceUpdate('composing', jid);
-        const textSample = String(preparedContent?.text || preparedContent?.caption || '');
-        const typingDelayMs = Math.min(1250, Math.max(450, Math.round(textSample.length * 10)));
-        await typingWait(typingDelayMs);
-      } catch {
-        // Presence update failure must never block actual message delivery
+  const executeSend = async (): Promise<boolean> => {
+    const now = Date.now();
+    if (!isDeleteOp && !isUrgentControl) {
+      if (now < globalRateLimitPauseUntil) {
+        return false;
+      }
+
+      pruneRecentTs(globalOutboundTimestamps, 60_000, now);
+      if (globalOutboundTimestamps.length >= 18) {
+        console.warn('[Anti-Ban Pacer] Global 1-min outbound cap reached (18/min) — skipping non-critical reply to protect WhatsApp account.');
+        return false;
+      }
+
+      if (jid.endsWith('@g.us')) {
+        const gArr = perGroupOutboundTimestamps.get(jid) || [];
+        pruneRecentTs(gArr, 60_000, now);
+        if (gArr.length >= 6) {
+          console.warn(`[Anti-Ban Pacer] Per-group 1-min cap reached for ${jid} — throttling bot chatter cleanly.`);
+          return false;
+        }
+        perGroupOutboundTimestamps.set(jid, gArr);
+      }
+
+      const elapsed = now - lastOutboundDispatchedAt;
+      const minHumanGapMs = 950 + Math.floor(Math.random() * 650); // 0.95s - 1.60s natural spacing
+      if (lastOutboundDispatchedAt > 0 && elapsed < minHumanGapMs) {
+        await typingWait(minHumanGapMs - elapsed);
       }
     }
 
-    const sentMsg = await sock.sendMessage(jid, preparedContent, options);
+    const settings = getSettings();
+    const shouldShowTyping =
+      settings.botTypingEnabled !== false &&
+      !isDeleteOp &&
+      !options?.skipTyping &&
+      Boolean(sock?.user) &&
+      Boolean((sock as any)?.ws?.isOpen ?? true);
 
-    if (!preparedContent?.delete) {
-      const outText = String(preparedContent?.text || preparedContent?.caption || '').trim();
-      if (outText) {
+    try {
+      if (shouldShowTyping) {
+        try {
+          await sock.sendPresenceUpdate('composing', jid);
+          const textSample = String(preparedContent?.text || preparedContent?.caption || '');
+          const typingDelayMs = Math.min(1350, Math.max(500, Math.round(textSample.length * 10) + Math.floor(Math.random() * 220)));
+          await typingWait(typingDelayMs);
+        } catch {
+          // Presence update failure must never block actual message delivery
+        }
+      }
+
+      const sentMsg = await sock.sendMessage(jid, preparedContent, options);
+      const sentTs = Date.now();
+      if (!isDeleteOp) {
+        lastOutboundDispatchedAt = sentTs;
+        globalOutboundTimestamps.push(sentTs);
         if (jid.endsWith('@g.us')) {
-          captureBotOutgoingGroupMessage({
-            groupId: jid,
-            groupName: getCachedGroupMetadataSync(jid)?.subject,
-            messageId: sentMsg?.key?.id || undefined,
-            senderJid: sock?.user?.id,
-            text: outText,
-            quotedMessage: options?.quotedPreview,
-          });
-        } else if (jid.endsWith('@s.whatsapp.net') || jid.endsWith('@lid')) {
-          captureBotOutgoingPrivateMessage({
-            chatId: jid,
-            messageId: sentMsg?.key?.id || undefined,
-            senderJid: sock?.user?.id,
-            text: outText,
-            quotedMessage: options?.quotedPreview,
-            source: options?.isDashboardOutgoing ? 'dashboard_outgoing' : 'bot_outgoing',
-          });
+          const arr = perGroupOutboundTimestamps.get(jid) || [];
+          arr.push(sentTs);
+          perGroupOutboundTimestamps.set(jid, arr);
         }
       }
-    }
 
-    if (shouldShowTyping) {
-      sock.sendPresenceUpdate('paused', jid).catch(() => {});
-    }
-    if (!options?.isRecoveryNotice) {
-      for (const transientCat of ['wa_send_429', 'wa_send_500', 'wa_send_502', 'wa_send_503', 'wa_send_504']) {
-        if (activeProblemsMap.has(transientCat)) {
-          resolveServerProblem(transientCat, {
-            details: 'WhatsApp মেসেজ ডেলিভারি ও সার্ভার রেসপন্স এখন সম্পূর্ণ স্বাভাবিক রয়েছে।',
-            thanksNote: 'ধন্যবাদ বস! সাময়িক সার্ভার জট কেটে গেছে এবং মেসেজ পাঠানো স্বাভাবিক হয়েছে।',
-            sock,
-          }).catch(() => {});
+      if (!isDeleteOp) {
+        const outText = String(preparedContent?.text || preparedContent?.caption || '').trim();
+        if (outText) {
+          if (jid.endsWith('@g.us')) {
+            captureBotOutgoingGroupMessage({
+              groupId: jid,
+              groupName: getCachedGroupMetadataSync(jid)?.subject,
+              messageId: sentMsg?.key?.id || undefined,
+              senderJid: sock?.user?.id,
+              text: outText,
+              quotedMessage: options?.quotedPreview,
+            });
+          } else if (jid.endsWith('@s.whatsapp.net') || jid.endsWith('@lid')) {
+            captureBotOutgoingPrivateMessage({
+              chatId: jid,
+              messageId: sentMsg?.key?.id || undefined,
+              senderJid: sock?.user?.id,
+              text: outText,
+              quotedMessage: options?.quotedPreview,
+              source: options?.isDashboardOutgoing ? 'dashboard_outgoing' : 'bot_outgoing',
+            });
+          }
         }
       }
-    }
-    return true;
-  } catch (err: any) {
-    if (shouldShowTyping) {
-      sock.sendPresenceUpdate('paused', jid).catch(() => {});
-    }
-    const msg = err?.message || String(err);
-    const statusCode = Number(err?.output?.statusCode || err?.status || 0);
-    if (msg.includes('Connection Closed') || msg.includes('Closed') || msg.includes('not connected')) {
-      console.warn(`[Baileys Socket Warn] Cannot send message to ${jid} because connection was closed/reconnecting.`);
-    } else {
-      console.error(`[Baileys Socket Error] Failed to send message to ${jid}:`, msg);
-      if (statusCode === 429 || statusCode >= 500) {
-        reportServerProblem(
-          {
-            category: `wa_send_${statusCode}`,
-            title: statusCode === 429 ? 'WhatsApp রেট-লিমিট সতর্কতা (429)' : `WhatsApp সার্ভার এরর (${statusCode})`,
-            details: msg,
-            suggestion: 'বট স্বয়ংক্রিয়ভাবে গতি নিয়ন্ত্রণ করছে। কিছুক্ষণ পর স্বাভাবিক হয়ে যাবে।',
-          },
-          sock
-        );
+
+      if (shouldShowTyping) {
+        sock.sendPresenceUpdate('paused', jid).catch(() => {});
       }
+      if (!options?.isRecoveryNotice) {
+        for (const transientCat of ['wa_send_429', 'wa_send_500', 'wa_send_502', 'wa_send_503', 'wa_send_504']) {
+          if (activeProblemsMap.has(transientCat)) {
+            resolveServerProblem(transientCat, {
+              details: 'WhatsApp মেসেজ ডেলিভারি ও সার্ভার রেসপন্স এখন সম্পূর্ণ স্বাভাবিক রয়েছে।',
+              thanksNote: 'ধন্যবাদ বস! সাময়িক সার্ভার জট কেটে গেছে এবং মেসেজ পাঠানো স্বাভাবিক হয়েছে।',
+              sock,
+            }).catch(() => {});
+          }
+        }
+      }
+      return true;
+    } catch (err: any) {
+      if (shouldShowTyping) {
+        sock.sendPresenceUpdate('paused', jid).catch(() => {});
+      }
+      const msg = err?.message || String(err);
+      const statusCode = Number(err?.output?.statusCode || err?.status || 0);
+      if (statusCode === 429 || /rate-?overlimit|too many/i.test(msg)) {
+        globalRateLimitPauseUntil = Date.now() + 25_000;
+        console.warn('[Anti-Ban Backoff] 429 rate-limit detected — pausing non-delete outbound replies for 25s.');
+      }
+      if (msg.includes('Connection Closed') || msg.includes('Closed') || msg.includes('not connected')) {
+        console.warn(`[Baileys Socket Warn] Cannot send message to ${jid} because connection was closed/reconnecting.`);
+      } else {
+        console.error(`[Baileys Socket Error] Failed to send message to ${jid}:`, msg);
+        if (statusCode === 429 || statusCode >= 500) {
+          reportServerProblem(
+            {
+              category: `wa_send_${statusCode}`,
+              title: statusCode === 429 ? 'WhatsApp রেট-লিমিট সতর্কতা (429)' : `WhatsApp সার্ভার এরর (${statusCode})`,
+              details: msg,
+              suggestion: 'বট স্বয়ংক্রিয়ভাবে গতি নিয়ন্ত্রণ করছে (২৫ সেকেন্ড Anti-Ban কুলডাউন)। কিছুক্ষণ পর স্বাভাবিক হয়ে যাবে।',
+            },
+            sock
+          );
+        }
+      }
+      return false;
     }
-    return false;
+  };
+
+  if (isDeleteOp) {
+    return executeSend();
   }
+  return enqueueOutboundTask(executeSend);
 }
 
 // -------------------------------------------------------------
@@ -3185,7 +3277,7 @@ async function executeServerAdminGroupCommand(
         reason: `সার্ভার অ্যাডমিন (@${adminPhone}) রিপ্লাই রিমুভ কমান্ড`,
         details: `রিপ্লাই করা মেসেজ/ভয়েস (${quotedCtx.stanzaId}) সাথে সাথে ডিলিট করা হয়েছে`,
       });
-      sock.sendMessage(groupId, { react: { text: '✅', key: msg.key } }).catch(() => {});
+      void safeReactMessage(sock, groupId, msg.key, '✅');
     } else {
       addActivityLog({
         groupId,
@@ -3259,7 +3351,7 @@ async function executeServerAdminGroupCommand(
         db.stats.kickedMembers++;
         delete db.warnings[`${groupId}:${target.jid}`];
         saveDatabase();
-        sock.sendMessage(groupId, { react: { text: '✅', key: msg.key } }).catch(() => {});
+        void safeReactMessage(sock, groupId, msg.key, '✅');
         if (!settings.silentModeration) {
           const hideName = Boolean(settings.hideNameOnDelete);
           await safeSendMessage(
@@ -3331,7 +3423,7 @@ async function executeServerAdminGroupCommand(
       });
 
       if (res.success) {
-        sock.sendMessage(groupId, { react: { text: '✅', key: msg.key } }).catch(() => {});
+        void safeReactMessage(sock, groupId, msg.key, '✅');
       } else {
         await safeSendMessage(
           sock,
@@ -3359,7 +3451,7 @@ async function executeServerAdminGroupCommand(
     for (const target of targets) {
       const removed = unrestrictUser(groupId, target.jid, target.candidateJids, replyTargetQuote);
       if (removed) {
-        sock.sendMessage(groupId, { react: { text: '✅', key: msg.key } }).catch(() => {});
+        void safeReactMessage(sock, groupId, msg.key, '✅');
       } else {
         await safeSendMessage(
           sock,
@@ -3407,7 +3499,7 @@ async function executeServerAdminGroupCommand(
 
       await safeSendMessage(sock, groupId, { text: rulesText }, { quoted: replyTargetQuote });
     }
-    sock.sendMessage(groupId, { react: { text: '📜', key: msg.key } }).catch(() => {});
+    void safeReactMessage(sock, groupId, msg.key, '📜');
     return;
   }
 
@@ -3497,7 +3589,7 @@ async function executeServerAdminGroupCommand(
         warningCount: count,
       });
     }
-    sock.sendMessage(groupId, { react: { text: '⚠️', key: msg.key } }).catch(() => {});
+    void safeReactMessage(sock, groupId, msg.key, '⚠️');
     return;
   }
 
@@ -3669,7 +3761,7 @@ async function executeServerAdminGroupCommand(
       try {
         await sock.groupParticipantsUpdate(groupId, [target.jid], cmd.type);
         delete groupMetaCache[groupId];
-        sock.sendMessage(groupId, { react: { text: '✅', key: msg.key } }).catch(() => {});
+        void safeReactMessage(sock, groupId, msg.key, '✅');
         await safeSendMessage(
           sock,
           groupId,
@@ -3714,7 +3806,7 @@ async function executeServerAdminGroupCommand(
       },
       quotedTargetStub ? { quoted: quotedTargetStub } : undefined
     );
-    sock.sendMessage(groupId, { react: { text: '📢', key: msg.key } }).catch(() => {});
+    void safeReactMessage(sock, groupId, msg.key, '📢');
     return;
   }
 
@@ -3827,7 +3919,7 @@ async function executeServerAdminGroupCommand(
       `💡 _টিপস: যেকোনো মেসেজে রিপ্লাই করে লিখলে অ্যাকশন ঠিক ওই মেসেজ/সদস্যের ওপরই হবে!_`;
 
     await safeSendMessage(sock, groupId, { text: menuText }, { quoted: replyTargetQuote });
-    sock.sendMessage(groupId, { react: { text: '📋', key: msg.key } }).catch(() => {});
+    void safeReactMessage(sock, groupId, msg.key, '📋');
   }
 }
 
@@ -4801,7 +4893,7 @@ export async function handleGroupParticipantsUpdate(
       return;
     }
 
-    const meta = await getGroupMeta(sock, groupId, true);
+    const meta = await getGroupMeta(sock, groupId, false);
     const groupSubject = meta?.subject || 'আমাদের গ্রুপ';
     const memberCount = meta?.participants?.length || 0;
 
@@ -4899,8 +4991,14 @@ export async function handleGroupParticipantsUpdate(
     }
 
     // Send Group Rules Notice to New Member's Private Inbox + Short @Mention Notice in Group
-    if (inboxRulesEnabled && addedMembers.length > 0) {
+    // Large-group Anti-Ban protection: avoid mass unsolicited DMs during bulk joins (>3) or high DM volume (>4 per 10 mins)
+    if (inboxRulesEnabled && addedMembers.length > 0 && addedMembers.length <= 3) {
       const now = Date.now();
+      pruneRecentTs(newMemberDmGlobalTimestamps, 10 * 60_000, now);
+      if (newMemberDmGlobalTimestamps.length >= 4) {
+        console.warn('[Anti-Ban DM Guard] Skipping new-member DM burst (>4 DMs in 10m) to protect account.');
+        return;
+      }
       for (const [k, ts] of recentNewMemberRulesSent.entries()) {
         if (now - ts > 60_000) recentNewMemberRulesSent.delete(k);
       }
@@ -4909,10 +5007,14 @@ export async function handleGroupParticipantsUpdate(
       const dmSucceeded: typeof addedMembers = [];
 
       for (const member of addedMembers) {
+        const currentNow = Date.now();
+        pruneRecentTs(newMemberDmGlobalTimestamps, 10 * 60_000, currentNow);
+        if (newMemberDmGlobalTimestamps.length >= 4) break;
+
         const dedupeKey = `${groupId}:${member.participantUser}`;
         const prevTs = recentNewMemberRulesSent.get(dedupeKey);
-        if (prevTs && now - prevTs < 30_000) continue;
-        recentNewMemberRulesSent.set(dedupeKey, now);
+        if (prevTs && currentNow - prevTs < 30_000) continue;
+        recentNewMemberRulesSent.set(dedupeKey, currentNow);
 
         const memberTag = `@${member.displayNum}`;
         const inboxRulesText = customRulesTemplate
@@ -4933,6 +5035,7 @@ export async function handleGroupParticipantsUpdate(
         }
 
         if (dmSent) {
+          newMemberDmGlobalTimestamps.push(Date.now());
           dmSucceeded.push(member);
         } else {
           addActivityLog({
@@ -4947,7 +5050,7 @@ export async function handleGroupParticipantsUpdate(
         }
 
         if (addedMembers.length > 1) {
-          await new Promise((r) => setTimeout(r, 250));
+          await new Promise((r) => setTimeout(r, 2000 + Math.floor(Math.random() * 1200)));
         }
       }
 

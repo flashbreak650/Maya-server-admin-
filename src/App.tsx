@@ -1127,7 +1127,7 @@ export default function App() {
         } catch {}
         setPairingError(null);
       } else {
-        if (data.status === 'pairing' && data.pairingCode) {
+        if (data.status === 'pairing' && (data.pairingCode || data.qrCode)) {
           const nextExp =
             data.pairingExpiresAt && data.pairingExpiresAt > Date.now()
               ? data.pairingExpiresAt
@@ -2282,18 +2282,93 @@ export default function App() {
     }
   };
 
-  // Start real WhatsApp pairing flow (protected against double-clicks & enforces 60s generator cooldown)
-  const handleStartPairing = async (forceNew = false) => {
-    if (pairingLockRef.current) return;
-
-    let clean = phoneNumber.replace(/\D/g, '');
-    if (clean.startsWith('1') && clean.length === 10) {
+  const normalizePairingPhoneDigits = (rawInput: string) => {
+    let clean = String(rawInput || '').replace(/\D/g, '');
+    if (clean.startsWith('00')) clean = clean.slice(2);
+    if (clean.startsWith('88001') && clean.length === 14) {
+      clean = '880' + clean.slice(4);
+    } else if (clean.startsWith('910') && clean.length === 13) {
+      clean = '91' + clean.slice(3);
+    } else if (clean.startsWith('1') && clean.length === 10) {
       clean = '880' + clean;
     } else if (clean.startsWith('01') && clean.length === 11) {
       clean = '88' + clean;
     }
+    return clean;
+  };
 
-    if (clean.length < 10) {
+  // Start pure QR-code pairing flow (works even when datacenter IP limits 8-digit phone codes)
+  const handleStartQrPairing = async () => {
+    if (pairingLockRef.current) return;
+    pairingLockRef.current = true;
+    setPairingMode('qr');
+    setIsPairingLoading(true);
+    setPairingError(null);
+    setLiveStatus((prev) => ({
+      ...prev,
+      status: 'connecting',
+      step: 'initializing',
+      pairingCode: '',
+      lastConnectionStatus: isBn ? 'নিরাপদ WhatsApp QR কোড তৈরি হচ্ছে...' : 'Generating WhatsApp QR code...',
+    }));
+    showNotification(isBn ? 'লাইভ WhatsApp QR কোড তৈরি হচ্ছে...' : 'Generating WhatsApp QR code...');
+
+    try {
+      const res = await callApi('/api/whatsapp/qr', 'POST');
+      if (res.alreadyConnected) {
+        setPairingExpiresAt(0);
+        showNotification(isBn ? 'ইতিমধ্যে WhatsApp কানেক্টেড রয়েছে!' : 'WhatsApp is already connected!');
+        pairingLockRef.current = false;
+        await checkStatus();
+        return;
+      }
+      if (res.qrCode) {
+        const now = Date.now();
+        const codeSec = Number(res.remainingSeconds || 120);
+        const expiresAt = Number(res.pairingExpiresAt || now + codeSec * 1000);
+        setPairingExpiresAt(expiresAt);
+        setTimerNowMs(now);
+        setLiveStatus((prev) => ({
+          ...prev,
+          status: 'pairing',
+          step: 'waiting_for_phone',
+          stepMessage: isBn
+            ? 'QR কোড প্রস্তুত! ফোনের WhatsApp > Linked Devices > Link a Device দিয়ে স্ক্যান করুন।'
+            : 'QR code ready! Scan from WhatsApp > Linked Devices.',
+          lastConnectionStatus: 'QR Code active — ready to scan',
+          online: false,
+          pairingCode: '',
+          qrCode: res.qrCode,
+          remainingSeconds: codeSec,
+          codeTotalSeconds: Number(res.codeTotalSeconds || 120),
+          pairingExpiresAt: expiresAt,
+          lastError: null,
+        }));
+        showNotification(isBn ? 'QR কোড প্রস্তুত! ফোন দিয়ে স্ক্যান করুন।' : 'QR code ready to scan!');
+      }
+    } catch (err: any) {
+      const msg = err.message || (isBn ? 'QR কোড তৈরি করা যায়নি' : 'Failed to generate QR code');
+      setPairingError(msg);
+      setLiveStatus((prev) => ({
+        ...prev,
+        status: 'disconnected',
+        step: 'error',
+        lastConnectionStatus: `Error: ${msg}`,
+      }));
+      showNotification(msg);
+    } finally {
+      pairingLockRef.current = false;
+      setIsPairingLoading(false);
+    }
+  };
+
+  // Start real WhatsApp pairing flow (protected against double-clicks & enforces 60s generator cooldown)
+  const handleStartPairing = async (forceNew = false) => {
+    if (pairingLockRef.current) return;
+
+    const clean = normalizePairingPhoneDigits(phoneNumber);
+
+    if (clean.length < 10 || clean.length > 15) {
       setPairingError(isBn ? 'সঠিক আন্তর্জাতিক ফোন নম্বর লিখুন (e.g. 88017XXXXXXXX)' : 'Enter valid phone number (e.g. 88017XXXXXXXX)');
       showNotification(isBn ? 'সঠিক ফোন নম্বর দিন' : 'Enter valid phone number');
       return;
@@ -5272,48 +5347,100 @@ export default function App() {
                     </div>
                   </div>
 
-                  <div className="form-group text-left mt-3">
-                    <label>{t.phoneInputLabel}</label>
-                    <input
-                      className="field font-mono tabular-nums min-h-[42px] text-xs sm:text-sm"
-                      value={phoneNumber}
-                      onChange={(e) => setPhoneNumber(e.target.value)}
-                      placeholder="8801XXXXXXXXX"
-                      type="tel"
-                    />
-                  </div>
+                  {pairingMode === 'code' ? (
+                    <>
+                      <div className="form-group text-left mt-3">
+                        <label>{t.phoneInputLabel}</label>
+                        <input
+                          className="field font-mono tabular-nums min-h-[42px] text-xs sm:text-sm"
+                          value={phoneNumber}
+                          onChange={(e) => setPhoneNumber(e.target.value)}
+                          placeholder="8801XXXXXXXXX"
+                          type="tel"
+                        />
+                        {phoneNumber.trim() && (
+                          <p className="text-[11px] text-[#087f55] font-mono font-bold mt-1.5 tabular-nums">
+                            {isBn ? 'যাচাইকৃত নম্বর: ' : 'Normalized: '}+{normalizePairingPhoneDigits(phoneNumber) || '—'}
+                          </p>
+                        )}
+                      </div>
 
-                  {pairingError && (
-                    <div className="bg-rose-50 border border-rose-200 text-rose-700 text-xs p-3 rounded-xl font-medium leading-relaxed text-left my-2.5">
-                      {pairingError}
+                      {pairingError && (
+                        <div className="bg-rose-50 border border-rose-200 text-rose-800 text-xs p-3 rounded-xl font-medium leading-relaxed text-left my-2.5 space-y-2">
+                          <p>{pairingError}</p>
+                          <button
+                            type="button"
+                            onClick={handleStartQrPairing}
+                            disabled={isPairingLoading}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#087f55] hover:bg-[#066946] text-white text-[11px] font-extrabold cursor-pointer transition-colors"
+                          >
+                            <QrIcon size={13} />
+                            <span>{isBn ? 'বিকল্প: QR কোড দিয়ে কানেক্ট করুন' : 'Switch to QR Code Linking'}</span>
+                          </button>
+                        </div>
+                      )}
+
+                      <button
+                        type="button"
+                        className={`min-h-[44px] w-full px-4 py-2.5 rounded-[12px] bg-gradient-to-r from-[#098a5c] to-[#07734c] hover:from-[#077850] hover:to-[#066341] disabled:opacity-60 disabled:cursor-not-allowed text-white text-xs font-extrabold shadow-[0_4px_14px_rgba(8,127,85,0.22)] flex items-center justify-center gap-2 whitespace-nowrap transition-all duration-150 active:scale-[0.985] cursor-pointer ${isPairingLoading ? 'opacity-80 pointer-events-none' : ''}`}
+                        onClick={() => handleStartPairing(false)}
+                        disabled={isPairingLoading || liveCooldownRemainingSec > 0}
+                      >
+                        {isPairingLoading ? (
+                          <RefreshCw size={15} className="animate-spin shrink-0" />
+                        ) : (
+                          <KeyRound size={15} className="shrink-0" />
+                        )}
+                        <span className="tabular-nums">
+                          {isPairingLoading
+                            ? isBn
+                              ? 'কোড জেনারেট হচ্ছে...'
+                              : 'Generating Pairing Code...'
+                            : liveCooldownRemainingSec > 0
+                            ? isBn
+                              ? `অপেক্ষা করুন (${formatTimerClock(liveCooldownRemainingSec)})`
+                              : `Please Wait (${formatTimerClock(liveCooldownRemainingSec)})`
+                            : t.genPairCodeBtn}
+                        </span>
+                      </button>
+                    </>
+                  ) : (
+                    <div className="mt-3 space-y-2.5 text-left">
+                      <p className="text-[11px] text-[#5f7368] leading-relaxed">
+                        {isBn
+                          ? 'যদি ৮-ডিজিট কোডে "Couldn\'t link device" দেখায়, তবে ফোনের ক্যামেরা দিয়ে QR কোড স্ক্যান করুন — এটি সরাসরি মোবাইল নেটওয়ার্ক থেকে সংযুক্ত হয় এবং সবচেয়ে নিরাপদ।'
+                          : 'If the 8-digit code is rejected on your phone, scan the live QR code directly from WhatsApp > Linked Devices.'}
+                      </p>
+                      {pairingError && (
+                        <div className="bg-rose-50 border border-rose-200 text-rose-700 text-xs p-3 rounded-xl font-medium leading-relaxed">
+                          {pairingError}
+                        </div>
+                      )}
+                      <button
+                        type="button"
+                        className={`min-h-[44px] w-full px-4 py-2.5 rounded-[12px] bg-gradient-to-r from-[#098a5c] to-[#07734c] hover:from-[#077850] hover:to-[#066341] disabled:opacity-60 text-white text-xs font-extrabold shadow-[0_4px_14px_rgba(8,127,85,0.22)] flex items-center justify-center gap-2 whitespace-nowrap transition-all duration-150 active:scale-[0.985] cursor-pointer`}
+                        onClick={handleStartQrPairing}
+                        disabled={isPairingLoading}
+                      >
+                        {isPairingLoading ? (
+                          <RefreshCw size={15} className="animate-spin shrink-0" />
+                        ) : (
+                          <QrIcon size={15} className="shrink-0" />
+                        )}
+                        <span>
+                          {isPairingLoading
+                            ? isBn
+                              ? 'QR কোড তৈরি হচ্ছে...'
+                              : 'Generating QR Code...'
+                            : isBn
+                            ? 'নিরাপদ QR কোড নিন (সবচেয়ে কার্যকর)'
+                            : 'Generate Live QR Code'}
+                        </span>
+                      </button>
                     </div>
                   )}
 
-                  <button
-                    type="button"
-                    className={`min-h-[44px] w-full px-4 py-2.5 rounded-[12px] bg-gradient-to-r from-[#098a5c] to-[#07734c] hover:from-[#077850] hover:to-[#066341] disabled:opacity-60 disabled:cursor-not-allowed text-white text-xs font-extrabold shadow-[0_4px_14px_rgba(8,127,85,0.22)] flex items-center justify-center gap-2 whitespace-nowrap transition-all duration-150 active:scale-[0.985] cursor-pointer ${isPairingLoading ? 'opacity-80 pointer-events-none' : ''}`}
-                    onClick={() => handleStartPairing(false)}
-                    disabled={isPairingLoading || liveCooldownRemainingSec > 0}
-                  >
-                    {isPairingLoading ? (
-                      <RefreshCw size={15} className="animate-spin shrink-0" />
-                    ) : (
-                      <KeyRound size={15} className="shrink-0" />
-                    )}
-                    <span className="tabular-nums">
-                      {isPairingLoading
-                        ? isBn
-                          ? 'কোড জেনারেট হচ্ছে...'
-                          : 'Generating Pairing Code...'
-                        : liveCooldownRemainingSec > 0
-                        ? isBn
-                          ? `অপেক্ষা করুন (${formatTimerClock(liveCooldownRemainingSec)})`
-                          : `Please Wait (${formatTimerClock(liveCooldownRemainingSec)})`
-                        : t.genPairCodeBtn}
-                    </span>
-                  </button>
-
-                  {liveCooldownRemainingSec > 0 && (
+                  {liveCooldownRemainingSec > 0 && pairingMode === 'code' && (
                     <div className="mt-2.5 p-2.5 rounded-xl bg-amber-50/80 border border-amber-200/80 space-y-1.5 text-left">
                       <div className="flex items-center justify-between gap-2 text-[11px]">
                         <span className="font-bold text-amber-900">
@@ -5382,7 +5509,11 @@ export default function App() {
                   {(liveStatus.pairingCode || liveStatus.qrCode) && liveCodeRemainingSec > 0 && (
                     <div className="mt-4 pt-4 border-t border-emerald-950/[0.06] text-left">
                       <div className="flex justify-between items-center text-xs font-extrabold text-[#0f291e]">
-                        <span>{isBn ? 'অফিশিয়াল পেয়ারিং কোড' : 'Official Pairing Code'}</span>
+                        <span>
+                          {pairingMode === 'qr' || !liveStatus.pairingCode
+                            ? isBn ? 'লাইভ WhatsApp QR কোড' : 'Live WhatsApp QR Code'
+                            : isBn ? 'অফিশিয়াল পেয়ারিং কোড' : 'Official Pairing Code'}
+                        </span>
                         <span
                           className={`font-mono font-extrabold tabular-nums ${
                             liveCodeRemainingSec <= 30 ? 'text-amber-700' : 'text-[#087f55]'
@@ -5401,15 +5532,20 @@ export default function App() {
                         />
                       </div>
 
-                      {pairingMode === 'code' ? (
+                      {pairingMode === 'code' && liveStatus.pairingCode ? (
                         <div className="mt-2.5 p-4 rounded-2xl bg-[#f4faf6] border border-emerald-950/[0.08] text-center">
+                          {liveStatus.phoneNumber && (
+                            <p className="text-[11px] font-mono font-extrabold text-[#065f3e] tabular-nums mb-1">
+                              {isBn ? 'নম্বর: ' : 'Phone: '}+{liveStatus.phoneNumber}
+                            </p>
+                          )}
                           <h2 className="text-2xl sm:text-3xl font-mono font-extrabold tracking-[0.22em] text-[#087f55] tabular-nums my-2 select-all">
                             {liveStatus.pairingCode}
                           </h2>
                           <p className="text-[11px] text-[#5f7368] mb-2">
                             {isBn
-                              ? 'WhatsApp অ্যাপের Linked Devices এ গিয়ে কোডটি লিখুন এবং ফোনে কনফার্ম চাপুন'
-                              : 'Enter this code in WhatsApp > Linked Devices and confirm on your phone'}
+                              ? 'ফোনের WhatsApp > Linked Devices এ গিয়ে কোডটি লিখুন (অবশ্যই উপরের নম্বরটি আপনার ফোনের WhatsApp নম্বরের সাথে মিলতে হবে)'
+                              : 'Enter this code in WhatsApp > Linked Devices for the exact phone number shown above'}
                           </p>
                           <div className="grid grid-cols-2 gap-2.5 mt-3">
                             <button
@@ -5433,17 +5569,44 @@ export default function App() {
                                 : t.getNewCodeBtn}
                             </button>
                           </div>
+                          {liveStatus.qrCode && (
+                            <button
+                              type="button"
+                              onClick={handleStartQrPairing}
+                              disabled={isPairingLoading}
+                              className="mt-2.5 w-full min-h-[38px] px-3 py-1.5 rounded-[10px] bg-white hover:bg-[#f6fbf8] text-[#087f55] border border-emerald-700/20 text-[11px] font-extrabold flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                            >
+                              <QrIcon size={13} />
+                              <span>{isBn ? 'কোড না নিলে QR কোড স্ক্যান করে কানেক্ট করুন →' : 'Prefer QR Scan? Switch to QR Code →'}</span>
+                            </button>
+                          )}
                         </div>
                       ) : (
-                        <div className="my-3 text-center">
+                        <div className="my-3 p-4 rounded-2xl bg-[#f4faf6] border border-emerald-950/[0.08] text-center space-y-2">
                           {liveStatus.qrCode ? (
-                            <img
-                              src={liveStatus.qrCode}
-                              alt="WhatsApp QR Code"
-                              className="w-48 h-48 mx-auto rounded-2xl border border-emerald-950/[0.08] p-2 bg-white shadow-sm"
-                            />
+                            <>
+                              <img
+                                src={liveStatus.qrCode}
+                                alt="WhatsApp QR Code"
+                                className="w-52 h-52 mx-auto rounded-2xl border border-emerald-950/[0.08] p-2.5 bg-white shadow-sm"
+                              />
+                              <p className="text-[11px] text-[#5f7368] leading-relaxed">
+                                {isBn
+                                  ? 'ফোনের WhatsApp > Linked Devices > Link a Device খুলে সরাসরি ক্যামেরা দিয়ে এই QR কোডটি স্ক্যান করুন।'
+                                  : 'Open WhatsApp > Linked Devices > Link a Device and scan this QR code directly.'}
+                              </p>
+                              <button
+                                type="button"
+                                onClick={handleStartQrPairing}
+                                disabled={isPairingLoading}
+                                className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-[10px] bg-white hover:bg-[#f6fbf8] border border-emerald-950/12 text-xs font-bold text-[#0f291e] cursor-pointer transition-colors"
+                              >
+                                <RefreshCw size={13} className={isPairingLoading ? 'animate-spin' : ''} />
+                                <span>{isBn ? 'নতুন QR রিফ্রেশ করুন' : 'Refresh QR'}</span>
+                              </button>
+                            </>
                           ) : (
-                            <p className="text-xs text-slate-500 py-4">QR Loading...</p>
+                            <p className="text-xs text-slate-500 py-4">{isBn ? 'QR কোড লোড হচ্ছে...' : 'QR Loading...'}</p>
                           )}
                         </div>
                       )}

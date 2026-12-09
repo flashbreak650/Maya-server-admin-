@@ -1133,6 +1133,7 @@ function setupSocketEvents(sock: WASocket, socketToken: number) {
             sock,
           });
           for (const g of Object.values(groups)) {
+            if (socketToken !== activeSocketToken || sock !== currentSock) break;
             if (g?.id && isBotGroupAdminFromMeta(sock, g)) {
               await resolveAdminPermissionProblemsForGroup(g.id, g.subject || 'WhatsApp Group', sock);
             }
@@ -1143,7 +1144,7 @@ function setupSocketEvents(sock: WASocket, socketToken: number) {
         } catch {
           // non-blocking
         }
-      }, 200);
+      }, 1500);
     } else if (connection === 'close') {
       const statusCode = (lastDisconnect?.error as any)?.output?.statusCode;
       const errMsg = lastDisconnect?.error?.message || 'Connection closed';
@@ -1633,6 +1634,7 @@ async function initializeExistingSession() {
       ? 'Completing verified WhatsApp login...'
       : 'Restoring saved session...';
 
+    const restoredDigits = String(state.creds?.me?.id || '').split(':')[0].split('@')[0].replace(/\D/g, '');
     const sock = makeWASocket({
       version,
       logger,
@@ -1641,10 +1643,10 @@ async function initializeExistingSession() {
         creds: state.creds,
         keys: makeCacheableSignalKeyStore(state.keys, logger),
       },
-      browser: Browsers.windows('Chrome'),
-      countryCode: 'BD',
+      browser: Browsers.macOS('Chrome'),
+      countryCode: inferCountryCode(restoredDigits),
       syncFullHistory: false,
-      shouldSyncHistoryMessage: () => true,
+      shouldSyncHistoryMessage: () => false,
       markOnlineOnConnect: false,
       generateHighQualityLinkPreview: false,
       emitOwnEvents: false,
@@ -1681,6 +1683,19 @@ async function initializeExistingSession() {
 /**
  * Format and validate international phone number
  */
+function inferCountryCode(cleanPhone: string): string {
+  if (cleanPhone.startsWith('880')) return 'BD';
+  if (cleanPhone.startsWith('91')) return 'IN';
+  if (cleanPhone.startsWith('92')) return 'PK';
+  if (cleanPhone.startsWith('966')) return 'SA';
+  if (cleanPhone.startsWith('971')) return 'AE';
+  if (cleanPhone.startsWith('60')) return 'MY';
+  if (cleanPhone.startsWith('65')) return 'SG';
+  if (cleanPhone.startsWith('44')) return 'GB';
+  if (cleanPhone.startsWith('1')) return 'US';
+  return 'BD';
+}
+
 function formatAndValidatePhone(inputPhone: string): { valid: boolean; cleanPhone: string; error?: string } {
   if (!inputPhone) {
     return { valid: false, cleanPhone: '', error: 'ফোন নম্বর প্রদান করুন (যেমন: 88017XXXXXXXX)' };
@@ -1689,7 +1704,11 @@ function formatAndValidatePhone(inputPhone: string): { valid: boolean; cleanPhon
   if (clean.startsWith('00')) {
     clean = clean.slice(2);
   }
-  if (clean.startsWith('1') && clean.length === 10) {
+  if (clean.startsWith('88001') && clean.length === 14) {
+    clean = '880' + clean.slice(4);
+  } else if (clean.startsWith('910') && clean.length === 13) {
+    clean = '91' + clean.slice(3);
+  } else if (clean.startsWith('1') && clean.length === 10) {
     clean = '880' + clean;
   } else if (clean.startsWith('01') && clean.length === 11) {
     clean = '88' + clean;
@@ -1702,6 +1721,65 @@ function formatAndValidatePhone(inputPhone: string): { valid: boolean; cleanPhon
     };
   }
   return { valid: true, cleanPhone: clean };
+}
+
+function attachPrimaryPairingIqObserver(sock: WASocket) {
+  const ws = (sock as any)?.ws;
+  let settled = false;
+  let resolvedValue: { accepted: boolean; errorCode?: number; errorText?: string } | null = null;
+  let notify: ((val: { accepted: boolean; errorCode?: number; errorText?: string }) => void) | null = null;
+
+  const finish = (val: { accepted: boolean; errorCode?: number; errorText?: string }) => {
+    if (settled) return;
+    settled = true;
+    resolvedValue = val;
+    try {
+      ws?.off?.('CB:iq', onIq);
+    } catch {}
+    if (notify) {
+      notify(val);
+      notify = null;
+    }
+  };
+
+  const onIq = (node: any) => {
+    const type = node?.attrs?.type;
+    if (type === 'error') {
+      const children = Array.isArray(node?.content) ? node.content : [];
+      const errChild = children.find((c: any) => c?.tag === 'error') || node;
+      const errCode = Number(errChild?.attrs?.code || node?.attrs?.code || 400);
+      const errText = String(errChild?.attrs?.text || node?.attrs?.text || 'WhatsApp rejected pairing request');
+      finish({ accepted: false, errorCode: Number.isFinite(errCode) ? errCode : 400, errorText: errText });
+    } else if (type === 'result' && node?.attrs?.from === 's.whatsapp.net') {
+      finish({ accepted: true });
+    }
+  };
+
+  try {
+    ws?.on?.('CB:iq', onIq);
+  } catch {}
+
+  return {
+    waitForResult(timeoutMs = 2400): Promise<{ accepted: boolean; errorCode?: number; errorText?: string }> {
+      if (settled && resolvedValue) {
+        return Promise.resolve(resolvedValue);
+      }
+      return new Promise((resolve) => {
+        const timer = setTimeout(() => {
+          finish({ accepted: true });
+        }, timeoutMs);
+        notify = (val) => {
+          clearTimeout(timer);
+          resolve(val);
+        };
+      });
+    },
+    cleanup() {
+      try {
+        ws?.off?.('CB:iq', onIq);
+      } catch {}
+    },
+  };
 }
 
 /**
@@ -1772,10 +1850,10 @@ async function startRealPairingFlow(cleanPhone: string): Promise<{ pairingCode: 
           creds: state.creds,
           keys: makeCacheableSignalKeyStore(state.keys, logger),
         },
-        browser: Browsers.windows('Chrome'),
-        countryCode: cleanPhone.startsWith('880') ? 'BD' : 'US',
+        browser: Browsers.macOS('Chrome'),
+        countryCode: inferCountryCode(cleanPhone),
         syncFullHistory: false,
-        shouldSyncHistoryMessage: () => true,
+        shouldSyncHistoryMessage: () => false,
         markOnlineOnConnect: false,
         generateHighQualityLinkPreview: false,
         emitOwnEvents: false,
@@ -1823,16 +1901,31 @@ async function startRealPairingFlow(cleanPhone: string): Promise<{ pairingCode: 
             resolved = true;
             clearTimeout(timer);
             sock.ev.off('connection.update', onUpdate);
+            const iqObserver = attachPrimaryPairingIqObserver(sock);
 
             try {
-              await new Promise((r) => setTimeout(r, 450));
+              await new Promise((r) => setTimeout(r, 1050));
               if (myToken !== activeSocketToken || sock !== currentSock) {
+                iqObserver.cleanup();
                 return reject(new Error('Socket superseded before pairing request'));
               }
 
               console.log(`[Baileys Engine] Noise handshake successful. Requesting pairing code for ${cleanPhone}...`);
               const rawCode = await withTimeout(sock.requestPairingCode(cleanPhone), 15000);
-              console.log(`[Baileys Engine] SUCCESS! Real WhatsApp pairing code generated: ${rawCode}`);
+              const iqCheck = await iqObserver.waitForResult(2400);
+
+              if (!iqCheck.accepted) {
+                const errCode = iqCheck.errorCode || 400;
+                const reasonMsg =
+                  errCode === 429 || errCode === 405 || errCode === 406
+                    ? `WhatsApp এই ক্লাউড IP-তে ৮-ডিজিট নাম্বার কোড সাময়িক সীমিত করেছে (Code ${errCode})। দয়া করে উপরের "QR Code" ট্যাব থেকে QR কোড স্ক্যান করে কানেক্ট করুন — এটি ১০০% কাজ করে!`
+                    : `WhatsApp +${cleanPhone} নম্বরের ৮-ডিজিট কোড রিকোয়েস্ট গ্রহণ করেনি (Code ${errCode}: ${iqCheck.errorText || 'Invalid number'})। আপনার ফোনের WhatsApp অ্যাকাউন্ট নম্বরটি হুবহু মিলিয়ে দেখুন অথবা "QR Code" ট্যাব দিয়ে স্ক্যান করুন।`;
+                const rejectErr = new Error(reasonMsg) as any;
+                rejectErr.output = { statusCode: errCode };
+                throw rejectErr;
+              }
+
+              console.log(`[Baileys Engine] SUCCESS! Real WhatsApp pairing code verified & generated: ${rawCode}`);
 
               const formattedCode =
                 rawCode.length === 8 && !rawCode.includes('-')
@@ -1845,7 +1938,7 @@ async function startRealPairingFlow(cleanPhone: string): Promise<{ pairingCode: 
               lastPairingRequestAt = now;
               botState.status = 'pairing';
               botState.step = 'waiting_for_phone';
-              botState.stepMessage = 'রিয়েল কোড প্রস্তুত! ০২:০০ মিনিটের মধ্যে ফোনের WhatsApp থেকে কোডটি এন্টার করুন।';
+              botState.stepMessage = `রিয়েল কোড প্রস্তুত (+${cleanPhone})! ০২:০০ মিনিটের মধ্যে ফোনের WhatsApp থেকে কোডটি এন্টার করুন।`;
               botState.lastConnectionStatus = 'Pairing code active — waiting for confirmation';
               botState.pairingCode = formattedCode;
               botState.qrCodeDataUrl = qrUrl;
@@ -1855,8 +1948,9 @@ async function startRealPairingFlow(cleanPhone: string): Promise<{ pairingCode: 
 
               resolve({ pairingCode: formattedCode, qrCode: qrUrl });
             } catch (err: any) {
+              iqObserver.cleanup();
               console.error('[Baileys Engine] requestPairingCode failed:', err.message);
-              const errStatus = (err as any)?.output?.statusCode;
+              const errStatus = Number((err as any)?.output?.statusCode || 0);
               if (errStatus === 403 || errStatus === 429) {
                 lastPairingRequestAt = Date.now();
               }
@@ -1867,8 +1961,8 @@ async function startRealPairingFlow(cleanPhone: string): Promise<{ pairingCode: 
               botState.pairingCode = '';
               botState.qrCodeDataUrl = '';
               botState.pairingStartedAt = 0;
-              botState.stepMessage = `কোড জেনারেট ত্রুটি: ${err.message || 'WhatsApp error'}`;
-              botState.lastConnectionStatus = `Error: ${err.message || 'Pairing failed'}`;
+              botState.stepMessage = err.message || 'WhatsApp pairing error';
+              botState.lastConnectionStatus = `Error (${errStatus || 'Pairing'}): ${err.message || 'Pairing failed'}`;
               botState.lastError = err.message || 'Pairing failed';
               reject(err);
             }
@@ -1918,6 +2012,149 @@ async function startRealPairingFlow(cleanPhone: string): Promise<{ pairingCode: 
   })();
 
   return pairingInFlightPromise;
+}
+
+/**
+ * Pure QR-Code Linking Flow (Does NOT trigger 8-digit phone code companion_hello limits)
+ * Works reliably on datacenter cloud IPs because trust originates from the user's phone camera scan.
+ */
+async function startQrPairingFlow(): Promise<{ qrCode: string }> {
+  if (pairingInFlightPromise && pairingInFlightPhone === '__QR__') {
+    const res = await pairingInFlightPromise;
+    return { qrCode: res.qrCode };
+  }
+
+  pairingInFlightPhone = '__QR__';
+  pairingInFlightPromise = (async () => {
+    try {
+      manualDisconnect = false;
+      reconnectAttempts = 0;
+      pairingVerifyPending = false;
+      clearPairingExpiryTimer();
+
+      destroyCurrentSocket();
+      const myToken = activeSocketToken;
+      await pendingCredsSavePromise.catch(() => {});
+
+      botState.groups = [];
+      botState.user = null;
+      botState.pairingCode = '';
+      botState.qrCodeDataUrl = '';
+      botState.pairingStartedAt = 0;
+      botState.phoneNumber = '';
+      wipePrimarySessionsDir('fresh QR pairing request');
+
+      const { state, saveCreds } = await useMultiFileAuthState(SESSIONS_DIR);
+      const version = await resolveLatestWaVersion();
+
+      botState.status = 'connecting';
+      botState.step = 'initializing';
+      botState.stepMessage = 'নিরাপদ QR কোড তৈরি হচ্ছে...';
+      botState.lastConnectionStatus = 'Generating live WhatsApp QR code...';
+      botState.lastError = null;
+
+      const sock = makeWASocket({
+        version,
+        logger,
+        printQRInTerminal: false,
+        auth: {
+          creds: state.creds,
+          keys: makeCacheableSignalKeyStore(state.keys, logger),
+        },
+        browser: Browsers.macOS('Chrome'),
+        countryCode: 'BD',
+        syncFullHistory: false,
+        shouldSyncHistoryMessage: () => false,
+        markOnlineOnConnect: false,
+        generateHighQualityLinkPreview: false,
+        emitOwnEvents: false,
+        connectTimeoutMs: 45000,
+        keepAliveIntervalMs: 30000,
+        defaultQueryTimeoutMs: 60000,
+        retryRequestDelayMs: 2500,
+        maxMsgRetryCount: 3,
+        cachedGroupMetadata: async (jid: string) => getCachedGroupMetadataSync(jid),
+      });
+
+      currentSock = sock;
+      sock.ev.on('creds.update', () => {
+        void queueCredsSave(saveCreds, myToken);
+      });
+      setupSocketEvents(sock, myToken);
+
+      return await new Promise<{ pairingCode: string; qrCode: string }>((resolve, reject) => {
+        let resolved = false;
+        const timer = setTimeout(() => {
+          if (!resolved) {
+            resolved = true;
+            sock.ev.off('connection.update', onUpdate);
+            destroyCurrentSocket();
+            wipePrimarySessionsDir('QR handshake timeout');
+            botState.status = 'disconnected';
+            botState.step = 'error';
+            botState.pairingCode = '';
+            botState.qrCodeDataUrl = '';
+            botState.pairingStartedAt = 0;
+            botState.stepMessage = 'QR কোড তৈরি টাইমআউট হয়েছে। পুনরায় চেষ্টা করুন।';
+            botState.lastConnectionStatus = 'QR handshake timeout';
+            botState.lastError = botState.stepMessage;
+            reject(new Error(botState.stepMessage));
+          }
+        }, 35000);
+
+        const onUpdate = async (update: any) => {
+          if (resolved || myToken !== activeSocketToken || sock !== currentSock) return;
+          if (update.qr) {
+            resolved = true;
+            clearTimeout(timer);
+            sock.ev.off('connection.update', onUpdate);
+            try {
+              const qrUrl = await QRCode.toDataURL(update.qr, { margin: 2, scale: 6 });
+              const now = Date.now();
+              botState.status = 'pairing';
+              botState.step = 'waiting_for_phone';
+              botState.stepMessage = 'QR কোড প্রস্তুত! ফোনের WhatsApp > Linked Devices > Link a Device দিয়ে স্ক্যান করুন।';
+              botState.lastConnectionStatus = 'QR Code active — scan with WhatsApp phone camera';
+              botState.pairingCode = '';
+              botState.qrCodeDataUrl = qrUrl;
+              botState.pairingStartedAt = now;
+              botState.lastError = null;
+              schedulePairingExpiryTimer();
+              resolve({ pairingCode: '', qrCode: qrUrl });
+            } catch (e: any) {
+              reject(e);
+            }
+          } else if (update.connection === 'close' && !resolved) {
+            resolved = true;
+            clearTimeout(timer);
+            sock.ev.off('connection.update', onUpdate);
+            const err = update.lastDisconnect?.error as any;
+            const statusCode = err?.output?.statusCode;
+            const friendly = formatPairingFailureMessage(statusCode, err?.message);
+            destroyCurrentSocket();
+            wipePrimarySessionsDir(`QR close (${statusCode || 'unknown'})`);
+            botState.status = 'disconnected';
+            botState.step = 'error';
+            botState.pairingCode = '';
+            botState.qrCodeDataUrl = '';
+            botState.pairingStartedAt = 0;
+            botState.stepMessage = friendly;
+            botState.lastConnectionStatus = `Closed (${statusCode || 'Err'}): ${err?.message || 'QR Failure'}`;
+            botState.lastError = friendly;
+            reject(new Error(friendly));
+          }
+        };
+
+        sock.ev.on('connection.update', onUpdate);
+      });
+    } finally {
+      pairingInFlightPromise = null;
+      pairingInFlightPhone = '';
+    }
+  })();
+
+  const res = await pairingInFlightPromise;
+  return { qrCode: res.qrCode };
 }
 
 // API Routes
@@ -2012,6 +2249,51 @@ app.post('/api/whatsapp/pair', async (req: Request, res: Response) => {
       cooldownActive: timingErr.cooldownSeconds > 0,
       ...timingErr,
       error: err.message || 'Failed to generate genuine WhatsApp pairing code from server',
+    });
+  }
+});
+
+// 1b. Dedicated QR-Code Pairing Endpoint (No 8-digit phone-pairing limits)
+app.post('/api/whatsapp/qr', async (_req: Request, res: Response) => {
+  try {
+    expireActivePairingIfNeeded();
+    if (currentSock?.authState?.creds?.registered && botState.status === 'connected') {
+      return res.json({
+        success: true,
+        alreadyConnected: true,
+        message: 'WhatsApp is already connected and active!',
+        user: botState.user,
+      });
+    }
+
+    const timingBefore = getPairingTimingFields();
+    if (
+      botState.status === 'pairing' &&
+      !botState.pairingCode &&
+      botState.qrCodeDataUrl &&
+      isSocketAlive(currentSock) &&
+      timingBefore.remainingSeconds > 0
+    ) {
+      return res.json({
+        success: true,
+        qrCode: botState.qrCodeDataUrl,
+        alreadyPairing: true,
+        ...timingBefore,
+      });
+    }
+
+    const result = await startQrPairingFlow();
+    const timingAfter = getPairingTimingFields();
+    return res.json({
+      success: true,
+      qrCode: result.qrCode,
+      ...timingAfter,
+    });
+  } catch (err: any) {
+    console.error('[API /api/whatsapp/qr] Error:', err.message || err);
+    return res.status(500).json({
+      success: false,
+      error: err.message || 'QR কোড তৈরি করা যায়নি। পুনরায় চেষ্টা করুন।',
     });
   }
 });

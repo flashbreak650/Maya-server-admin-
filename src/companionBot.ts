@@ -295,14 +295,34 @@ function cleanPhoneDigits(jidOrPhone?: string): string {
   return String(jidOrPhone).split(':')[0].split('@')[0].replace(/\D/g, '');
 }
 
+function inferCompanionCountryCode(cleanPhone: string): string {
+  if (cleanPhone.startsWith('880')) return 'BD';
+  if (cleanPhone.startsWith('91')) return 'IN';
+  if (cleanPhone.startsWith('92')) return 'PK';
+  if (cleanPhone.startsWith('966')) return 'SA';
+  if (cleanPhone.startsWith('971')) return 'AE';
+  if (cleanPhone.startsWith('60')) return 'MY';
+  if (cleanPhone.startsWith('65')) return 'SG';
+  if (cleanPhone.startsWith('44')) return 'GB';
+  if (cleanPhone.startsWith('1')) return 'US';
+  return 'BD';
+}
+
 function formatAndValidatePhone(inputPhone: string): { valid: boolean; cleanPhone: string; error?: string } {
   if (!inputPhone) {
-    return { valid: false, cleanPhone: '', error: 'দ্বিতীয় অ্যাকাউন্টের ফোন নম্বর লিখুন (যেমন: 017XXXXXXXX)' };
+    return { valid: false, cleanPhone: '', error: 'দ্বিতীয় অ্যাকাউন্টের ফোন নম্বর লিখুন (যেমন: 88017XXXXXXXX)' };
   }
   let clean = String(inputPhone).replace(/\D/g, '');
   if (clean.startsWith('00')) clean = clean.slice(2);
-  if (clean.startsWith('1') && clean.length === 10) clean = '880' + clean;
-  else if (clean.startsWith('01') && clean.length === 11) clean = '88' + clean;
+  if (clean.startsWith('88001') && clean.length === 14) {
+    clean = '880' + clean.slice(4);
+  } else if (clean.startsWith('910') && clean.length === 13) {
+    clean = '91' + clean.slice(3);
+  } else if (clean.startsWith('1') && clean.length === 10) {
+    clean = '880' + clean;
+  } else if (clean.startsWith('01') && clean.length === 11) {
+    clean = '88' + clean;
+  }
   if (clean.length < 10 || clean.length > 15) {
     return {
       valid: false,
@@ -311,6 +331,65 @@ function formatAndValidatePhone(inputPhone: string): { valid: boolean; cleanPhon
     };
   }
   return { valid: true, cleanPhone: clean };
+}
+
+function attachPairingIqObserver(sock: WASocket) {
+  const ws = (sock as any)?.ws;
+  let settled = false;
+  let resolvedValue: { accepted: boolean; errorCode?: number; errorText?: string } | null = null;
+  let notify: ((val: { accepted: boolean; errorCode?: number; errorText?: string }) => void) | null = null;
+
+  const finish = (val: { accepted: boolean; errorCode?: number; errorText?: string }) => {
+    if (settled) return;
+    settled = true;
+    resolvedValue = val;
+    try {
+      ws?.off?.('CB:iq', onIq);
+    } catch {}
+    if (notify) {
+      notify(val);
+      notify = null;
+    }
+  };
+
+  const onIq = (node: any) => {
+    const type = node?.attrs?.type;
+    if (type === 'error') {
+      const children = Array.isArray(node?.content) ? node.content : [];
+      const errChild = children.find((c: any) => c?.tag === 'error') || node;
+      const errCode = Number(errChild?.attrs?.code || node?.attrs?.code || 400);
+      const errText = String(errChild?.attrs?.text || node?.attrs?.text || 'WhatsApp rejected pairing request');
+      finish({ accepted: false, errorCode: Number.isFinite(errCode) ? errCode : 400, errorText: errText });
+    } else if (type === 'result' && node?.attrs?.from === 's.whatsapp.net') {
+      finish({ accepted: true });
+    }
+  };
+
+  try {
+    ws?.on?.('CB:iq', onIq);
+  } catch {}
+
+  return {
+    waitForResult(timeoutMs = 2400): Promise<{ accepted: boolean; errorCode?: number; errorText?: string }> {
+      if (settled && resolvedValue) {
+        return Promise.resolve(resolvedValue);
+      }
+      return new Promise((resolve) => {
+        const timer = setTimeout(() => {
+          finish({ accepted: true });
+        }, timeoutMs);
+        notify = (val) => {
+          clearTimeout(timer);
+          resolve(val);
+        };
+      });
+    },
+    cleanup() {
+      try {
+        ws?.off?.('CB:iq', onIq);
+      } catch {}
+    },
+  };
 }
 
 function unwrapMessageContent(content: proto.IMessage | null | undefined): proto.IMessage | undefined {
@@ -962,8 +1041,8 @@ async function restoreCompanionSession() {
         creds: state.creds,
         keys: makeCacheableSignalKeyStore(state.keys, logger),
       },
-      browser: Browsers.ubuntu('Chrome'),
-      countryCode: 'BD',
+      browser: Browsers.macOS('Chrome'),
+      countryCode: inferCompanionCountryCode(cleanPhoneDigits(state.creds?.me?.id)),
       syncFullHistory: false,
       shouldSyncHistoryMessage: () => false,
       markOnlineOnConnect: false,
@@ -1121,8 +1200,8 @@ export async function startCompanionPairing(phoneInput: string): Promise<{ pairi
           creds: state.creds,
           keys: makeCacheableSignalKeyStore(state.keys, logger),
         },
-        browser: Browsers.ubuntu('Chrome'),
-        countryCode: cleanPhone.startsWith('880') ? 'BD' : 'US',
+        browser: Browsers.macOS('Chrome'),
+        countryCode: inferCompanionCountryCode(cleanPhone),
         syncFullHistory: false,
         shouldSyncHistoryMessage: () => false,
         markOnlineOnConnect: false,
@@ -1168,12 +1247,23 @@ export async function startCompanionPairing(phoneInput: string): Promise<{ pairi
             resolved = true;
             clearTimeout(timer);
             sock.ev.off('connection.update', onUpdate);
+            const iqObserver = attachPairingIqObserver(sock);
             try {
-              await new Promise((r) => setTimeout(r, 450));
+              await new Promise((r) => setTimeout(r, 1050));
               if (myToken !== activeCompanionToken || sock !== companionSock) {
+                iqObserver.cleanup();
                 return reject(new Error('Companion socket superseded'));
               }
               const rawCode = await withCompanionTimeout(sock.requestPairingCode(cleanPhone), 15000);
+              const iqCheck = await iqObserver.waitForResult(2400);
+              if (!iqCheck.accepted) {
+                const err = new Error(
+                  `WhatsApp সার্ভার +${cleanPhone} নম্বরের পেয়ারিং কোড রিকোয়েস্ট বাতিল করেছে (Code ${iqCheck.errorCode || 400})। নম্বরটি সঠিক WhatsApp নম্বর কিনা যাচাই করুন অথবা QR কোড ব্যবহার করুন।`
+                ) as any;
+                err.output = { statusCode: iqCheck.errorCode || 400 };
+                throw err;
+              }
+
               console.log(`[Companion Baileys] 8-digit pairing code generated for ${cleanPhone}: ${rawCode}`);
               const formatted =
                 rawCode.length === 8 && !rawCode.includes('-')
@@ -1194,6 +1284,7 @@ export async function startCompanionPairing(phoneInput: string): Promise<{ pairi
               scheduleCompanionExpiryTimer();
               resolve({ pairingCode: formatted, qrCode: qrUrl });
             } catch (err: any) {
+              iqObserver.cleanup();
               const errStatus = (err as any)?.output?.statusCode;
               if (errStatus === 403 || errStatus === 429) {
                 lastPairingRequestAt = Date.now();

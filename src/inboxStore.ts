@@ -1623,6 +1623,7 @@ async function refreshGroupAvatarsInBackground(sock: WASocket, groupIds: string[
   ensureInboxDirs();
 
   for (const groupId of groupIds) {
+    if (!sock?.user || (sock as any)?.ws?.isOpen === false) break;
     const existing = inboxIndex.groups[groupId];
     const hasFreshAvatar =
       existing?.avatarFetchedAt &&
@@ -1680,7 +1681,7 @@ async function refreshGroupAvatarsInBackground(sock: WASocket, groupIds: string[
       }
     }
 
-    await new Promise((r) => setTimeout(r, 250));
+    await new Promise((r) => setTimeout(r, 650 + Math.floor(Math.random() * 450)));
   }
 }
 
@@ -2028,6 +2029,7 @@ async function pumpSenderAvatarQueue() {
       const task = pendingSenderAvatarQueue.shift()!;
       try {
         if (isInboxDiskLow(12)) continue;
+        if (!task.sock?.user || (task.sock as any)?.ws?.isOpen === false) continue;
         let picUrl: string | undefined;
         for (const jid of task.jids) {
           try {
@@ -2083,7 +2085,7 @@ async function pumpSenderAvatarQueue() {
         queuedSenderAvatarKeys.delete(task.key);
       }
 
-      await new Promise((r) => setTimeout(r, 180));
+      await new Promise((r) => setTimeout(r, 850 + Math.floor(Math.random() * 450)));
     }
   } finally {
     senderAvatarWorkerRunning = false;
@@ -2095,6 +2097,7 @@ export function enqueueSenderAvatarsForInboxMessages(sock: WASocket | null, reco
   const seen = new Set<string>();
   const batch: Array<{ key: string; jids: string[] }> = [];
   for (const r of records) {
+    if (batch.length >= 20) break;
     const sKey = resolveSenderAvatarKey(r.senderPhone, r.senderJid, r.senderAltJid);
     if (!sKey || seen.has(sKey)) continue;
     seen.add(sKey);
@@ -2116,7 +2119,7 @@ export async function forceRefreshGroupInboxData(sock: WASocket | null, groupId:
   }
   await refreshGroupAvatarsInBackground(sock, [groupId]).catch(() => {});
   const records = loadGroupMessages(groupId);
-  enqueueSenderAvatarsForInboxMessages(sock, records.slice(-50), false);
+  enqueueSenderAvatarsForInboxMessages(sock, records.slice(-20), false);
 }
 
 export function buildBaileysQuotedFromRecord(
